@@ -23,12 +23,12 @@ jobs:
           - os: ubuntu-24.04-arm
             target: linux-arm64
             tui: true
-          - os: macos-13
-            target: macos-x64
+          - os: macos-latest
+            target: macos-arm64
             tui: true
           - os: windows-latest
             target: windows-x64
-            tui: false
+            tui: true
 
     steps:
       - uses: actions/checkout@v4
