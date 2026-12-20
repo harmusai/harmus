@@ -4,6 +4,91 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0]
+
+### Added
+
+**Autonomous execution**
+- Task workspaces: each turn opens a task record with status, affected
+  files, timestamps, and persistence in the session transcript
+- `task.begin`, `task.end`, and `task.list` JSON-RPC methods
+- Failure classification with recovery guidance attached to failed tool
+  results (shell, build, tests, patches, provider, missing files,
+  invalid arguments)
+- Repeated tool-call cycle detection in addition to repeated identical
+  calls and repeated identical errors
+- Per-turn execution deadline (`turnTimeout`), configurable repetition
+  limits, and cancellation propagation
+- Final completion report with goal, files, commands, verification,
+  plan, and remaining issues; emitted by the CLI, TUI, and RPC
+- Automatic verification failures are fed back to the model for repair
+  before completion is reported
+
+**Repository intelligence**
+- `harmus map` repository overview: languages, frameworks, build systems,
+  package managers, entry points, test roots, config files, dependencies
+- Local import dependency graph and impact analysis (dependents and
+  relevant tests) used by review and planning
+- `repo.map`, `repo.dependencies`, and `repo.impact` JSON-RPC methods
+
+**Review and change management**
+- `harmus review [--staged] [--focus text] [paths...]` reviews changes
+  without modifying files
+- Deterministic findings plus one model review pass; provider failures are
+  reported without discarding deterministic findings
+- Findings carry severity, file, location, category, reasoning, and a
+  suggested correction
+- Checkpoints snapshot files before Harmus writes them; restoration
+  refuses to overwrite files changed after the agent wrote them
+- `harmus checkpoint [list|restore] [--session id] [--force]`
+- Checkpoints can be disabled with `checkpoints: false`
+
+**TUI**
+- `/diff [path]` terminal diff viewer with added/removed coloring
+- `/review` review panel with severity coloring
+- `/checkpoint [restore]` inspection and safe restoration
+- Subagent, compaction, verification, and final-report notices
+- Existing plan display stays synchronized through `update_plan` events
+
+**Providers and routing**
+- Model capability detection (`tools`, `streaming`, `structuredOutput`,
+  `vision`, context window) exposed through `model.info`,
+  `model.resolve`, `config.get`, and `doctor`
+- Optional per-role model routing: `planning`, `implementation`, `review`,
+  `summarization`; unset roles use the session/default model
+- Routing is used for planning, implementation, review, and
+  summarization without requiring multiple models
+
+**Experimental subagents**
+- `delegate` tool with research, review, and implementation roles
+- Explicit task descriptions, role-limited tools, step limits,
+  delegation limits, cancellation, and structured outcomes
+- Disabled by default; implementation delegation requires an extra opt-in
+- Subagents cannot delegate again and cannot bypass approval rules
+
+**Installation and diagnostics**
+- Release workflow building Linux x86_64/ARM64, macOS x86_64/ARM64, and
+  Windows x86_64 archives with SHA-256 checksums
+- Installers prefer verified prebuilt binaries and fall back to a locked
+  source build
+- `harmus doctor` reports capabilities, routing, subagents, checkpoints,
+  turn timeout, providers, project checks, and offline self-tests
+
+### Changed
+- Version bumped to 0.3.0 across Rust crates, TypeScript packages, and the
+  plugin SDK
+- Review, planning, and summarization can use routed models
+- Session transcripts persist task summaries, task workspaces, change
+  records, and verification state
+
+### Security
+- Checkpoint restoration never runs destructive Git commands and leaves
+  conflicts untouched
+- Review mode is read-only
+- Subagents remain disabled by default and inherit the parent's approval
+  policy
+- Release downloads are checksum-verified before installation
+
 ## [0.2.0]
 
 ### Added

@@ -53,6 +53,13 @@ export async function cmdConfig(args: string[]): Promise<number> {
         console.log(`  timeouts     : request ${result.requestTimeout}s · bash ${result.bashTimeout}s`);
         console.log(`  context      : window ${result.context?.window ?? "auto"} · compact at ${Math.round((result.context?.compactThreshold ?? 0.8) * 100)}% · keep ${result.context?.compactKeepRecent} recent`);
         console.log(`  verify       : ${result.verify?.auto ? "auto" : "manual"} · ${(result.verify?.commands ?? []).join("; ") || "no checks detected"}`);
+        const routing = result.routing ?? {};
+        const routes = ["planning", "implementation", "review", "summarization"]
+                .filter((role) => routing[role])
+                .map((role) => `${role}=${routing[role]}`);
+        console.log(`  routing      : ${routes.length ? routes.join(", ") : "single model for all roles"}`);
+        console.log(`  subagents    : ${result.subagents?.enabled ? "enabled (experimental)" : "disabled"} · max delegations ${result.subagents?.maxDelegations ?? "?"}`);
+        console.log(`  checkpoints  : ${result.checkpoints === false ? "off" : "on"} · turn timeout ${result.turnTimeout ?? "?"}s`);
         console.log(`\n${bold("providers")}`);
         for (const p of result.providers ?? []) {
                 const key = p.hasKey ? dim("● key set") : dim("○ no key");

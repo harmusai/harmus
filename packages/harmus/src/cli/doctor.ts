@@ -3,7 +3,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { VERSION, findBinary, findCore } from "../binaries.ts";
+import { VERSION, findBinary } from "../binaries.ts";
 import { discoverPluginReport } from "../plugins/loader.ts";
 import { globalConfigPath, readJson } from "../settings.ts";
 import { bold, dim, green, red, yellow } from "../ansi.ts";
@@ -15,6 +15,9 @@ export async function cmdDoctor(): Promise<number> {
                 console.log(`  ${ok ? green("✓") : red("✗")} ${label.padEnd(13)} ${dim(note)}`);
                 if (!ok) failures++;
         };
+        const warn = (label: string, note = "") => {
+                console.log(`  ${yellow("!")} ${label.padEnd(13)} ${dim(note)}`);
+        };
 
         console.log(bold(`Harmus doctor — v${VERSION}`));
 
@@ -25,7 +28,8 @@ export async function cmdDoctor(): Promise<number> {
         check("harmus-core", !!core, core ?? "not found");
 
         const tui = findBinary("harmus-tui");
-        check("harmus-tui", !!tui, tui ?? "not found (interactive TUI unavailable; harmus ask still works)");
+        if (tui) check("harmus-tui", true, tui);
+        else warn("harmus-tui", "not installed — the interactive TUI is unavailable; harmus ask and review still work");
 
         const global = readJson(globalConfigPath());
         console.log(`  ${dim(`config: ${globalConfigPath()} ${global.model ? `(model: ${global.model})` : "(no model set)"}`)}`);
@@ -38,6 +42,10 @@ export async function cmdDoctor(): Promise<number> {
 
                 const info = await bridge.request("model.info", {}).catch(() => null);
                 check("model", !!info, info ? `${info.id} (${info.contextWindow} ctx, tools ${info.tools ? "yes" : "no"})` : "unresolved — run `harmus models` and set one");
+                if (info?.capabilities) {
+                        const caps = info.capabilities;
+                        console.log(`  ${dim(`capabilities: tools=${caps.tools} streaming=${caps.streaming} structured=${caps.structuredOutput} vision=${caps.vision}`)}`);
+                }
 
                 const cfg = await bridge.request("config.get", { cwd: process.cwd() });
                 const locals = (cfg.providers ?? []).filter((p: any) => p.id === "ollama" || p.id === "local");
@@ -46,9 +54,14 @@ export async function cmdDoctor(): Promise<number> {
                 const git = await bridge.request("git.summary", { cwd: process.cwd() }).catch(() => null);
                 console.log(`  ${dim(`context: ${(ctx.files ?? []).length} markdown file(s); tools: ${(tools.tools ?? []).length}`)}`);
                 console.log(`  ${dim(`project: ${cfg.projectRoot} · compact at ${Math.round((cfg.context?.compactThreshold ?? 0.8) * 100)}%`)}`);
+                const routing = cfg.routing ?? {};
+                console.log(`  ${dim(`routing: planning=${routing.planning ?? "default"} · implementation=${routing.implementation ?? "default"} · review=${routing.review ?? "default"} · summarization=${routing.summarization ?? "default"}`)}`);
+                const subagents = cfg.subagents ?? {};
+                console.log(`  ${dim(`checkpoints: ${cfg.checkpoints === false ? "off" : "on"} · subagents: ${subagents.enabled ? "on" : "off"} · turn timeout: ${cfg.turnTimeout ? `${cfg.turnTimeout}s` : "off"}`)}`);
                 console.log(`  ${dim(`verify: ${(cfg.verify?.detected?.commands ?? []).join("; ") || "none detected"}`)}`);
                 console.log(`  ${dim(`tests: ${(cfg.verify?.detected?.testCommands ?? []).join("; ") || "none detected"}`)}`);
-                console.log(`  ${dim(`git: ${git?.summary ?? "not a repository"}`)}`);
+                const gitLine = String(git?.summary ?? "not a repository").split("\n")[0];
+                console.log(`  ${dim(`git: ${gitLine}`)}`);
                 for (const p of locals) {
                         console.log(`  ${dim(`${p.id}: ${p.baseUrl}`)}`);
                 }

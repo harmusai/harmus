@@ -1,0 +1,109 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x64
+            tui: true
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            tui: true
+          - os: macos-13
+            target: macos-x64
+            tui: true
+          - os: macos-14
+            target: macos-arm64
+            tui: true
+          - os: windows-latest
+            target: windows-x64
+            tui: false
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build harmus-core
+        shell: bash
+        run: cargo build --release --locked -p harmus-core
+        working-directory: crates
+
+      - name: Fetch OpenTUI native library
+        if: matrix.tui
+        shell: bash
+        run: sh scripts/fetch-opentui-native.sh --print
+
+      - name: Build harmus-tui
+        if: matrix.tui
+        shell: bash
+        run: |
+          eval "$(sh ../scripts/fetch-opentui-native.sh)"
+          cargo build --release --locked -p harmus-tui
+        working-directory: crates
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -n 1)"
+          PKG="dist/package"
+          rm -rf dist
+          mkdir -p "$PKG"
+          cp "crates/target/release/harmus-core${EXE}" "$PKG/"
+          if [ "${{ matrix.tui }}" = "true" ]; then
+            cp "crates/target/release/harmus-tui${EXE}" "$PKG/"
+          fi
+          cp README.md LICENSE CHANGELOG.md "$PKG/"
+          ASSET="harmus-${VERSION}-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/$ASSET" -C "$PKG" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            ( cd dist && sha256sum "$ASSET" > "$ASSET.sha256" )
+          else
+            ( cd dist && shasum -a 256 "$ASSET" > "$ASSET.sha256" )
+          fi
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+        env:
+          EXE: ${{ runner.os == 'Windows' && '.exe' || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmus-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.sha256
+          generate_release_notes: true
+          fail_on_unmatched_files: true

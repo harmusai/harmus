@@ -3,7 +3,7 @@
 //! JSON-RPC server used by the TypeScript host (`rpc`).
 
 use harmus_core::agent::{provider_for, run_planning_turn, run_turn, AgentEvent, AgentHooks};
-use harmus_core::config::{instantiate, Config, ResolvedModel};
+use harmus_core::config::{instantiate, Config, ResolvedModel, TaskKind};
 use harmus_core::context::{load_context_files, render_context};
 use harmus_core::session::{Session, SessionSummary};
 use harmus_core::system::build_system_prompt;
@@ -12,6 +12,7 @@ use harmus_core::util::format_size;
 use serde_json::json;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 fn main() {
@@ -40,6 +41,9 @@ fn run(args: Vec<String>) -> i32 {
         Some("ask") => cmd_ask(&args[1..]),
         Some("plan") => cmd_plan(&args[1..]),
         Some("verify") => cmd_verify(&args[1..]),
+        Some("review") => cmd_review(&args[1..]),
+        Some("checkpoint") => cmd_checkpoint(&args[1..]),
+        Some("map") => cmd_map(&args[1..]),
         Some("git") => cmd_git(&args[1..]),
         Some("models") => cmd_models(&args[1..]),
         Some("tools") => cmd_tools(),
@@ -63,6 +67,11 @@ USAGE:
   harmus-core ask <prompt> [options]               one-shot agent request
   harmus-core plan <goal> [--model id]             produce a plan without changing files
   harmus-core verify [--cwd <dir>]                 run the project's checks
+  harmus-core review [--staged] [--focus <text>] [paths...]
+                                                   review changes without modifying files
+  harmus-core checkpoint [list|restore] [--session <id>] [--force]
+                                                   inspect or restore agent-generated changes
+  harmus-core map [--json]                         repository overview and dependencies
   harmus-core git [status|diff|summary] [--cwd]    inspect the repository (read-only)
   harmus-core models [--provider <id>]             list models (API + local)
   harmus-core tools                                list built-in tools
@@ -211,7 +220,10 @@ fn cmd_ask(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let resolved = match config.resolve_model(Some(&session.model_id())) {
+        let resolved = match config.resolve_task_model(
+            harmus_core::config::TaskKind::Implementation,
+            Some(&session.model_id()),
+        ) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("harmus-core: {e}");
@@ -222,7 +234,14 @@ fn cmd_ask(args: &[String]) -> i32 {
         session.set_pre_dirty(harmus_core::git::dirty_paths(&config.project_root));
         (session, resolved)
     } else {
-        let model = flag_value(args, "--model").or_else(|| config.model.clone());
+        let model = flag_value(args, "--model")
+            .or_else(|| {
+                config
+                    .routing
+                    .for_task(harmus_core::config::TaskKind::Implementation)
+                    .map(str::to_string)
+            })
+            .or_else(|| config.model.clone());
         let resolved = match config.resolve_model(model.as_deref()) {
             Ok(r) => r,
             Err(e) => {
@@ -304,6 +323,11 @@ fn cmd_ask(args: &[String]) -> i32 {
         &mut hooks,
     ) {
         Ok(outcome) => {
+            let success = outcome
+                .report
+                .as_ref()
+                .map(|report| report.success)
+                .unwrap_or(outcome.verified != Some(false));
             if !json_mode {
                 let usage = outcome.usage;
                 eprintln!(
@@ -317,6 +341,14 @@ fn cmd_ask(args: &[String]) -> i32 {
                     eprintln!("# {} file(s) changed this session", outcome.changes.len());
                     if outcome.verified.is_none() {
                         eprintln!("# warning: these changes are unverified");
+                    }
+                }
+                if let Some(report) = &outcome.report {
+                    if !report.remaining.is_empty() {
+                        eprintln!("# remaining issues:");
+                        for issue in &report.remaining {
+                            eprintln!("#   - {issue}");
+                        }
                     }
                 }
                 if let Some(git) = &outcome.git {
@@ -337,15 +369,16 @@ fn cmd_ask(args: &[String]) -> i32 {
                         "verification": outcome.verification,
                         "changes": outcome.changes,
                         "plan": outcome.plan.map(|p| p.to_json()),
+                        "report": outcome.report,
                         "git": outcome.git,
                         "session": session.path.to_string_lossy(),
                     })
                 );
             }
-            if outcome.verified == Some(false) {
-                1
-            } else {
+            if success {
                 0
+            } else {
+                1
             }
         }
         Err(e) => {
@@ -366,7 +399,14 @@ fn cmd_plan(args: &[String]) -> i32 {
     let json_mode = has_flag(args, "--json");
     let cwd = harmus_core::util::absolute(&cwd_arg(args));
     let config = Config::load(&cwd);
-    let model = flag_value(args, "--model").or_else(|| config.model.clone());
+    let model = flag_value(args, "--model")
+        .or_else(|| {
+            config
+                .routing
+                .for_task(harmus_core::config::TaskKind::Planning)
+                .map(str::to_string)
+        })
+        .or_else(|| config.model.clone());
     let resolved = match config.resolve_model(model.as_deref()) {
         Ok(r) => r,
         Err(e) => {
@@ -462,6 +502,11 @@ fn print_event(event: &AgentEvent, json_mode: bool, suppress_text: bool) {
             );
         }
         AgentEvent::Verification { summary, .. } => eprintln!("# {summary}"),
+        AgentEvent::Subagent {
+            role,
+            status,
+            summary,
+        } => eprintln!("\n# subagent {role} {status}: {summary}"),
         AgentEvent::Notice { text } => eprintln!("# {text}"),
         AgentEvent::Usage { .. } | AgentEvent::TurnStart { .. } | AgentEvent::TurnEnd { .. } => {}
     }
@@ -509,6 +554,172 @@ fn cmd_verify(args: &[String]) -> i32 {
     } else {
         1
     }
+}
+
+fn cmd_review(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let staged = has_flag(args, "--staged");
+    let focus = flag_value(args, "--focus").unwrap_or_default();
+    let paths = positional(args, &["--cwd", "--focus", "--model"]);
+    let resolved = match flag_value(args, "--model") {
+        Some(model) => config.resolve_model(Some(&model)),
+        None => config.resolve_task_model(TaskKind::Review, None),
+    };
+    let resolved = match resolved {
+        Ok(model) => model,
+        Err(e) => {
+            eprintln!("# review: {e}");
+            return 2;
+        }
+    };
+    let provider = provider_for(&resolved);
+    let cancel = AtomicBool::new(false);
+    match harmus_core::review::review(
+        &config.project_root,
+        &config,
+        provider.as_ref(),
+        staged,
+        &paths,
+        &focus,
+        &cancel,
+    ) {
+        Ok(report) => {
+            if has_flag(args, "--json") {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.render());
+                eprintln!("# reviewed with {}", resolved.id());
+            }
+            if report.ok() {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("# review failed: {e}");
+            1
+        }
+    }
+}
+
+fn cmd_checkpoint(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let root = config.project_root;
+    let sub = positional(args, &["--cwd", "--session"])
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "list".into());
+    let session_id = match flag_value(args, "--session")
+        .or_else(|| harmus_core::checkpoint::latest_session(&root))
+    {
+        Some(id) => id,
+        None => {
+            eprintln!("# no checkpoints found");
+            return 1;
+        }
+    };
+    match sub.as_str() {
+        "list" => {
+            let entries = harmus_core::checkpoint::list(&root, &session_id);
+            if has_flag(args, "--json") {
+                println!("{}", json!({ "sessionId": session_id, "entries": entries }));
+            } else {
+                println!("checkpoints for session {session_id}");
+                if entries.is_empty() {
+                    println!("  none");
+                }
+                for entry in entries {
+                    println!(
+                        "  [{}] {} ({}, {})",
+                        entry.action, entry.relative, entry.tool, entry.at
+                    );
+                }
+            }
+            0
+        }
+        "restore" => {
+            let force = has_flag(args, "--force");
+            match harmus_core::checkpoint::restore(&root, &session_id, force) {
+                Ok(report) => {
+                    if has_flag(args, "--json") {
+                        println!(
+                            "{}",
+                            json!({ "report": report, "rendered": report.render() })
+                        );
+                    } else {
+                        print!("{}", report.render());
+                    }
+                    if report.conflicts.is_empty() {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                Err(e) => {
+                    eprintln!("# restore failed: {e}");
+                    1
+                }
+            }
+        }
+        other => {
+            eprintln!("harmus-core checkpoint: unknown subcommand `{other}` (list, restore)");
+            2
+        }
+    }
+}
+
+fn cmd_map(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let overview = harmus_core::repo::overview(&config.project_root);
+    if has_flag(args, "--json") {
+        println!("{}", serde_json::to_value(&overview).unwrap_or_default());
+        return 0;
+    }
+    println!("repository: {}", overview.root);
+    println!(
+        "  {} file(s), {}",
+        overview.file_count,
+        format_size(overview.total_bytes)
+    );
+    if !overview.languages.is_empty() {
+        let languages = overview
+            .languages
+            .iter()
+            .take(8)
+            .map(|l| format!("{} ({} files)", l.name, l.files))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  languages   : {languages}");
+    }
+    for (label, values) in [
+        ("build", &overview.build_systems),
+        ("packages", &overview.package_managers),
+        ("frameworks", &overview.frameworks),
+        ("entry points", &overview.entry_points),
+        ("tests", &overview.test_roots),
+        ("config", &overview.config_files),
+    ] {
+        if !values.is_empty() {
+            println!("  {label:<12}: {}", values.join(", "));
+        }
+    }
+    if !overview.dependencies.is_empty() {
+        println!(
+            "  dependencies: {}",
+            overview
+                .dependencies
+                .iter()
+                .take(20)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    0
 }
 
 fn cmd_git(args: &[String]) -> i32 {
@@ -827,12 +1038,17 @@ fn cmd_doctor(args: &[String]) -> i32 {
 
     match config.resolve_model(None) {
         Ok(r) => {
+            let caps = config.capabilities_for(&r);
             println!(
                 "  model      : {} ({:?}, context {}, tools {})",
                 r.id(),
                 r.kind(),
                 config.context_window_for(&r),
                 r.def.tools_enabled()
+            );
+            println!(
+                "  capabilities: tools={}, streaming={}, structured={}, vision={}",
+                caps.tools, caps.streaming, caps.structured_output, caps.vision
             );
         }
         Err(e) => {
@@ -885,6 +1101,43 @@ fn cmd_doctor(args: &[String]) -> i32 {
     println!(
         "  security   : confirmBash={}, allowDestructive={}, workspaceOnly={}",
         config.confirm_bash, config.allow_destructive, !config.allow_outside_workspace
+    );
+    println!(
+        "  routing    : {}",
+        if config.routing.is_empty() {
+            "single model for all roles".to_string()
+        } else {
+            [
+                ("planning", config.routing.planning.as_deref()),
+                ("implementation", config.routing.implementation.as_deref()),
+                ("review", config.routing.review.as_deref()),
+                ("summarization", config.routing.summarization.as_deref()),
+            ]
+            .iter()
+            .filter_map(|(role, model)| model.map(|m| format!("{role}={m}")))
+            .collect::<Vec<_>>()
+            .join(", ")
+        }
+    );
+    println!(
+        "  subagents  : {} (max delegations {}, max steps {}, implementation {})",
+        if config.subagents.enabled {
+            "enabled (experimental)"
+        } else {
+            "disabled"
+        },
+        config.subagents.max_delegations,
+        config.subagents.max_steps,
+        if config.subagents.allow_implementation {
+            "allowed"
+        } else {
+            "blocked"
+        }
+    );
+    println!(
+        "  checkpoints: {} (turn timeout {}s)",
+        if config.checkpoints { "on" } else { "off" },
+        config.turn_timeout_secs
     );
 
     for id in ["ollama", "local"] {

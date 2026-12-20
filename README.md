@@ -39,7 +39,19 @@ curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | s
 irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
 ```
 
-Both installers set up Bun and the Rust toolchain if missing, build the Rust core and the OpenTUI interface, and put `harmus`, `harmus-core`, and `harmus-tui` on your `PATH` (inside `~/.harmus/bin`).
+Both installers set up Bun, then use checksum-verified prebuilt binaries from
+the matching GitHub release when one exists. If no verified archive is
+available they fall back to a locked source build (installing the Rust
+toolchain only in that case). `harmus` and `harmus-core` are placed on your
+`PATH` inside `~/.harmus/bin`; on Linux and macOS the prebuilt `harmus-tui`
+is installed too. Windows currently uses the CLI (`harmus ask`, `harmus
+review`) while the TUI is built from source on Unix hosts.
+
+```sh
+sh install.sh --tag v0.3.0      # explicit release
+sh install.sh --source          # force a source build
+sh install.sh --prebuilt        # fail instead of falling back
+```
 
 <details>
 <summary><b>Build from source</b></summary>
@@ -68,7 +80,9 @@ harmus ask "summarize this repo"   # or run a one-shot task
 
 Harmus is a coding agent that lives in your terminal. It reads, writes, and edits files, runs shell commands, searches your codebase, and keeps a transcript of every session, using whichever model you choose.
 
-For larger tasks it can plan first, apply structured patches, run the project's tests, and report whether the result is verified. Sessions survive restarts and can be resumed, searched, renamed, or deleted. Git status and diffs are tracked before and after changes so pre-existing work is not overwritten silently.
+For larger tasks it can plan first, apply structured patches, run the project's tests, and report whether the result is verified. Every turn opens a task record with its affected files, and failed tool calls are classified with recovery guidance so the agent can change approach instead of looping. Checkpoints snapshot files before Harmus writes them, so agent changes can be inspected and safely restored without touching your own edits.
+
+Sessions survive restarts and can be resumed, searched, renamed, or deleted. Git status and diffs are tracked before and after changes so pre-existing work is not overwritten silently. `harmus review` inspects changes without modifying files and reports findings with severity, location, reasoning, and a suggested fix.
 
 It is built as three layers, each in the language best suited to the job:
 
@@ -144,8 +158,9 @@ The `.harmus/` directory is Harmus's project home:
 
 ```
 .harmus/
-├── settings.json     # model, provider overrides, confirmBash, maxTurns
+├── settings.json     # model, routing, verification, security, subagents
 ├── sessions/         # JSONL transcripts of every session
+├── checkpoints/      # pre-write snapshots for safe restoration
 ├── context/          # extra markdown injected into the system prompt
 ├── agents/           # agent notes (.md)
 ├── skills/           # skill docs (.md)
@@ -210,6 +225,9 @@ The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packa
 | `harmus ask\|run "task"` | One-shot request with the full loop, tools, and plugins (`--plan`, `--plan-only`, `--resume`, `--no-verify`, `--json`) |
 | `harmus plan "task"` | Produce a structured plan without modifying files |
 | `harmus verify` | Run detected checks and tests; exit 1 when they fail |
+| `harmus review [--staged] [--focus text] [paths…]` | Read-only review of the current changes |
+| `harmus checkpoint [list\|restore]` | Inspect or restore agent-generated changes |
+| `harmus map [--json]` | Repository languages, build systems, tests, and entry points |
 | `harmus models [--set id]` | Model catalog and selection |
 | `harmus init` | Scaffold `.harmus/`, `harmus.md`, `.harmusignore` |
 | `harmus context [--render]` | Show which markdown files load, and in what order |
@@ -233,6 +251,10 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
 - API keys are redacted from tool output and provider errors.
 - Plugins are validated before loading; invalid plugins are reported and
   skipped.
+- Checkpoint restoration refuses to overwrite files changed after Harmus
+  wrote them, and never runs destructive Git commands.
+- Experimental subagents are disabled by default, cannot delegate again, and
+  inherit the parent's approval policy.
 
 ## Development
 

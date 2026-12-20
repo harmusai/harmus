@@ -58,11 +58,20 @@ fn default_status() -> StepStatus {
     StepStatus::Pending
 }
 
+/// A dependency between plan steps: `from` depends on `to` (both zero-based).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanDependency {
+    pub from: usize,
+    pub to: usize,
+}
+
 /// A task plan for one user request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Plan {
     pub goal: String,
     pub steps: Vec<PlanStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<PlanDependency>,
     pub updated_at: String,
 }
 
@@ -71,8 +80,49 @@ impl Plan {
         Plan {
             goal: goal.into(),
             steps,
+            dependencies: Vec::new(),
             updated_at: crate::util::timestamp_iso(),
         }
+    }
+
+    /// Whether a step is blocked: pending with an unmet dependency.
+    pub fn is_blocked(&self, index: usize) -> bool {
+        if self.steps.get(index).map(|s| s.status) != Some(StepStatus::Pending) {
+            return false;
+        }
+        self.dependencies
+            .iter()
+            .filter(|dep| dep.from == index)
+            .any(|dep| {
+                self.steps
+                    .get(dep.to)
+                    .map(|step| step.status != StepStatus::Completed)
+                    .unwrap_or(true)
+            })
+    }
+
+    /// Indices of blocked steps.
+    pub fn blocked_steps(&self) -> Vec<usize> {
+        (0..self.steps.len())
+            .filter(|index| self.is_blocked(*index))
+            .collect()
+    }
+
+    pub fn blocked_count(&self) -> usize {
+        self.blocked_steps().len()
+    }
+
+    /// The next step to work on: first in-progress, then first unblocked
+    /// pending step. `None` when the plan is finished or fully blocked.
+    pub fn next_step(&self) -> Option<usize> {
+        self.steps
+            .iter()
+            .position(|s| s.status == StepStatus::InProgress)
+            .or_else(|| {
+                (0..self.steps.len()).find(|index| {
+                    self.steps[*index].status == StepStatus::Pending && !self.is_blocked(*index)
+                })
+            })
     }
 
     pub fn counts(&self) -> (usize, usize, usize, usize) {
@@ -112,6 +162,10 @@ impl Plan {
         if pending > 0 {
             parts.push(format!("{pending} pending"));
         }
+        let blocked = self.blocked_count();
+        if blocked > 0 {
+            parts.push(format!("{blocked} blocked"));
+        }
         parts.join(", ")
     }
 
@@ -119,19 +173,33 @@ impl Plan {
     pub fn render(&self) -> String {
         let mut out = format!("Plan: {}\n", self.goal);
         for (i, step) in self.steps.iter().enumerate() {
-            out.push_str(&format!(
-                "  {} {}. {}",
-                step.status.checkbox(),
-                i + 1,
-                step.title
-            ));
+            let blocked = self.is_blocked(i);
+            let checkbox = if blocked {
+                "[–]"
+            } else {
+                step.status.checkbox()
+            };
+            out.push_str(&format!("  {} {}. {}", checkbox, i + 1, step.title));
             if !step.note.is_empty() {
                 out.push_str(&format!(" — {}", step.note));
             }
             if step.status == StepStatus::InProgress {
                 out.push_str(" (in progress)");
             }
+            if blocked {
+                let deps = self
+                    .dependencies
+                    .iter()
+                    .filter(|d| d.from == i)
+                    .map(|d| (d.to + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(" (blocked by step {deps})"));
+            }
             out.push('\n');
+        }
+        if let Some(next) = self.next_step() {
+            out.push_str(&format!("Next: {}. {}\n", next + 1, self.steps[next].title));
         }
         out.push_str(&format!("Progress: {}", self.summary_line()));
         out
@@ -149,9 +217,11 @@ impl Plan {
     /// `steps` array (inside or outside a code fence) and, as a fallback,
     /// a markdown list or numbered list with optional checkboxes.
     pub fn from_model_text(goal: &str, text: &str) -> Option<Plan> {
-        if let Some(steps) = parse_json_steps(text) {
+        if let Some((steps, dependencies)) = parse_json_steps(text) {
             if !steps.is_empty() {
-                return Some(Plan::new(goal, steps));
+                let mut plan = Plan::new(goal, steps);
+                plan.dependencies = dependencies;
+                return Some(plan);
             }
         }
         let steps = parse_list_steps(text);
@@ -173,6 +243,7 @@ impl Plan {
             return Err("update_plan: a plan needs at least one step".into());
         }
         let mut parsed = Vec::new();
+        let mut dependencies = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let (title, status_raw, note) = match step {
                 Value::String(s) => (s.clone(), None, String::new()),
@@ -193,6 +264,28 @@ impl Plan {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    for dep in parse_depends_on(obj.get("depends_on")) {
+                        if dep == 0 {
+                            return Err(format!(
+                                "update_plan: depends_on for step {} is 1-based; got 0",
+                                i + 1
+                            ));
+                        }
+                        if dep > steps.len() {
+                            return Err(format!(
+                                "update_plan: step {} depends on step {dep}, but there are only {} steps",
+                                i + 1,
+                                steps.len()
+                            ));
+                        }
+                        if dep - 1 == i {
+                            return Err(format!("update_plan: step {} depends on itself", i + 1));
+                        }
+                        dependencies.push(PlanDependency {
+                            from: i,
+                            to: dep - 1,
+                        });
+                    }
                     (title, status, note)
                 }
                 _ => (String::new(), None, String::new()),
@@ -212,13 +305,74 @@ impl Plan {
                 note,
             });
         }
+        validate_dependencies(parsed.len(), &dependencies)?;
         self.steps = parsed;
+        self.dependencies = dependencies;
         self.updated_at = crate::util::timestamp_iso();
         Ok(())
     }
 }
 
-fn parse_json_steps(text: &str) -> Option<Vec<PlanStep>> {
+fn parse_depends_on(value: Option<&Value>) -> Vec<usize> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                    .map(|n| n as usize)
+            })
+            .collect(),
+        Value::Number(n) => n.as_u64().map(|n| vec![n as usize]).unwrap_or_default(),
+        Value::String(s) => s
+            .split(',')
+            .filter_map(|part| part.trim().parse::<usize>().ok())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn validate_dependencies(count: usize, dependencies: &[PlanDependency]) -> Result<(), String> {
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); count];
+    for dep in dependencies {
+        if dep.from >= count || dep.to >= count {
+            return Err("update_plan: dependency refers to a missing step".into());
+        }
+        if dep.from == dep.to {
+            return Err("update_plan: a step cannot depend on itself".into());
+        }
+        adjacency[dep.from].push(dep.to);
+    }
+    // 0 = unvisited, 1 = in progress, 2 = done.
+    fn visit(node: usize, adjacency: &[Vec<usize>], state: &mut [u8]) -> bool {
+        if state[node] == 1 {
+            return false;
+        }
+        if state[node] == 2 {
+            return true;
+        }
+        state[node] = 1;
+        for next in &adjacency[node] {
+            if !visit(*next, adjacency, state) {
+                return false;
+            }
+        }
+        state[node] = 2;
+        true
+    }
+    let mut state = vec![0u8; count];
+    for node in 0..count {
+        if !visit(node, &adjacency, &mut state) {
+            return Err("update_plan: dependency cycle detected".into());
+        }
+    }
+    Ok(())
+}
+
+fn parse_json_steps(text: &str) -> Option<(Vec<PlanStep>, Vec<PlanDependency>)> {
     for candidate in json_candidates(text) {
         let Ok(value) = serde_json::from_str::<Value>(&candidate) else {
             continue;
@@ -229,9 +383,29 @@ fn parse_json_steps(text: &str) -> Option<Vec<PlanStep>> {
             .or_else(|| value.as_array());
         if let Some(array) = array {
             let steps: Vec<PlanStep> = array.iter().filter_map(step_from_value).collect();
-            if !steps.is_empty() {
-                return Some(steps);
+            if steps.is_empty() {
+                continue;
             }
+            let mut dependencies = Vec::new();
+            for (index, item) in array.iter().enumerate() {
+                if index >= steps.len() {
+                    break;
+                }
+                if let Some(obj) = item.as_object() {
+                    for dep in parse_depends_on(obj.get("depends_on")) {
+                        if dep > 0 && dep <= steps.len() && dep - 1 != index {
+                            dependencies.push(PlanDependency {
+                                from: index,
+                                to: dep - 1,
+                            });
+                        }
+                    }
+                }
+            }
+            if validate_dependencies(steps.len(), &dependencies).is_err() {
+                dependencies.clear();
+            }
+            return Some((steps, dependencies));
         }
     }
     None
@@ -364,10 +538,11 @@ pub fn planning_system() -> String {
     out.push_str("- Do not claim to run tools or change files: planning is read-only.\n");
     out.push_str("- Read the request carefully; state assumptions briefly if needed.\n");
     out.push_str("- Produce 3-10 ordered steps. Each step names concrete files or components when possible.\n");
+    out.push_str("- Add `depends_on` with 1-based step numbers when a step cannot start before another finishes.\n");
     out.push_str("- Include a verification step (tests, build, or manual check) when the task changes code.\n");
     out.push_str("- Respond with a single JSON object and no prose outside it:\n\n");
     out.push_str(
-        "{\"steps\": [{\"title\": \"...\", \"status\": \"pending\"}], \"notes\": \"optional\"}\n\n",
+        "{\"steps\": [{\"title\": \"...\", \"status\": \"pending\", \"depends_on\": [1]}], \"notes\": \"optional\"}\n\n",
     );
     out.push_str(
         "Valid statuses: pending, in_progress, completed, failed. Use pending for new plans.\n",
@@ -447,6 +622,77 @@ mod tests {
             .update_from_input(&json!({"steps": [{"status": "pending"}]}))
             .unwrap_err();
         assert!(err.contains("no title"));
+    }
+
+    #[test]
+    fn tracks_dependencies_and_blocked_steps() {
+        let mut plan = Plan::new(
+            "ship",
+            vec![
+                PlanStep {
+                    title: "inspect".into(),
+                    status: StepStatus::Completed,
+                    note: String::new(),
+                },
+                PlanStep {
+                    title: "implement".into(),
+                    status: StepStatus::InProgress,
+                    note: String::new(),
+                },
+                PlanStep {
+                    title: "verify".into(),
+                    status: StepStatus::Pending,
+                    note: String::new(),
+                },
+                PlanStep {
+                    title: "report".into(),
+                    status: StepStatus::Pending,
+                    note: String::new(),
+                },
+            ],
+        );
+        plan.update_from_input(&json!({
+            "steps": [
+                {"title": "inspect", "status": "completed"},
+                {"title": "implement", "status": "in_progress"},
+                {"title": "verify", "status": "pending", "depends_on": [2]},
+                {"title": "report", "status": "pending", "depends_on": [3]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(plan.blocked_steps(), vec![2, 3]);
+        assert_eq!(plan.next_step(), Some(1));
+        let rendered = plan.render();
+        assert!(rendered.contains("[–] 3. verify"));
+        assert!(rendered.contains("blocked by step 2"));
+        assert!(rendered.contains("2 blocked"));
+        assert!(rendered.contains("Next: 2. implement"));
+    }
+
+    #[test]
+    fn rejects_cyclic_dependencies() {
+        let mut plan = Plan::new("g", vec![]);
+        let err = plan
+            .update_from_input(&json!({
+                "steps": [
+                    {"title": "a", "depends_on": [2]},
+                    {"title": "b", "depends_on": [1]}
+                ]
+            }))
+            .unwrap_err();
+        assert!(err.contains("cycle"), "{err}");
+    }
+
+    #[test]
+    fn parses_dependencies_from_model_json() {
+        let plan = Plan::from_model_text(
+            "g",
+            "{\"steps\":[{\"title\":\"a\"},{\"title\":\"b\",\"depends_on\":[1]}]}",
+        )
+        .unwrap();
+        assert_eq!(plan.dependencies.len(), 1);
+        assert_eq!(plan.dependencies[0], PlanDependency { from: 1, to: 0 });
+        assert!(plan.is_blocked(1));
     }
 
     #[test]

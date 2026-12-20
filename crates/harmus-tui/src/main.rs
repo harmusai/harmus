@@ -44,6 +44,8 @@ enum EntryKind {
         done: bool,
     },
     Plan,
+    Diff,
+    Review,
     Notice,
     Error,
     Verification {
@@ -106,10 +108,11 @@ type SharedSession = Rc<RefCell<Arc<Session>>>;
 
 enum UiMsg {
     Event(AgentEvent),
-    Done(Result<harmus_core::agent::TurnOutcome, String>),
+    Done(Box<Result<harmus_core::agent::TurnOutcome, String>>),
     PlanDone(Result<Plan, String>),
     Verification(VerificationReport),
     Compacted(Result<Option<harmus_core::compact::CompactionOutcome>, String>),
+    Review(Result<harmus_core::review::ReviewReport, String>),
     Approval(ApprovalRequest, mpsc::Sender<bool>),
 }
 
@@ -312,6 +315,9 @@ fn main() -> opentui::Result<()> {
                             "/sessions — recent sessions · /resume <id> to continue one",
                             "/summary <text> — set a persistent task summary",
                             "/git — working-tree summary",
+                            "/diff [path] — view changes made this session",
+                            "/review — review current changes without modifying files",
+                            "/checkpoint [restore] — list or restore agent-generated changes",
                             "/expand — toggle collapsed tool output (Ctrl+O)",
                             "/clear — clear the transcript view",
                             "/quit — leave (Esc also works)",
@@ -459,6 +465,60 @@ fn main() -> opentui::Result<()> {
                         Some(summary) => ui.push(Entry::new(EntryKind::Info, "", summary)),
                         None => ui.info("not a git repository"),
                     },
+                    "/diff" => {
+                        let current = session.borrow().clone();
+                        let only = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+                        let diff = collect_diff(&current, only.as_deref());
+                        if diff.trim().is_empty() {
+                            ui.info("no changes to show");
+                        } else {
+                            ui.push(Entry::new(EntryKind::Diff, "", diff));
+                        }
+                    }
+                    "/review" => {
+                        if ui.running.get() {
+                            ui.error("a turn is already running — Esc cancels it");
+                        } else {
+                            ui.running.set(true);
+                            status.set_text(" reviewing… (Esc cancels)");
+                            spawn_review(tx.clone(), config.clone(), session.borrow().clone());
+                        }
+                    }
+                    "/checkpoint" => {
+                        let current = session.borrow().clone();
+                        if rest.trim() == "restore" {
+                            match harmus_core::checkpoint::restore(&current.root, &current.id, false) {
+                                Ok(report) => {
+                                    if report.conflicts.is_empty() {
+                                        ui.push(Entry::new(
+                                            EntryKind::Info,
+                                            "",
+                                            report.render(),
+                                        ));
+                                    } else {
+                                        ui.push(Entry::new(
+                                            EntryKind::Error,
+                                            "",
+                                            report.render(),
+                                        ));
+                                    }
+                                }
+                                Err(e) => ui.error(format!("restore failed: {e}")),
+                            }
+                        } else {
+                            let entries =
+                                harmus_core::checkpoint::list(&current.root, &current.id);
+                            if entries.is_empty() {
+                                ui.info("no checkpoints for this session");
+                            }
+                            for entry in entries {
+                                ui.info(format!(
+                                    "[{}] {} ({}, {})",
+                                    entry.action, entry.relative, entry.tool, entry.at
+                                ));
+                            }
+                        }
+                    },
                     "/expand" => {
                         let next = !ui.expand_all.get();
                         ui.expand_all.set(next);
@@ -501,41 +561,52 @@ fn main() -> opentui::Result<()> {
                 changed = true;
                 match msg {
                     UiMsg::Event(event) => apply_event(&ui, event),
-                    UiMsg::Done(Ok(outcome)) => {
+                    UiMsg::Done(result) => {
                         ui.running.set(false);
-                        let usage = outcome.usage;
-                        ui.info(format!(
-                            "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
-                            outcome.turns,
-                            outcome.tool_calls,
-                            usage.input_tokens,
-                            usage.output_tokens
-                        ));
-                        match outcome.verified {
-                            Some(false) => {
-                                ui.error("verification failed — the changes are not verified")
-                            }
-                            Some(true) => ui.info("verified"),
-                            None => {
-                                if !outcome.changes.is_empty() {
-                                    ui.push(Entry::new(
-                                        EntryKind::Notice,
-                                        "",
-                                        format!(
-                                            "{} file(s) changed; these changes are unverified",
-                                            outcome.changes.len()
-                                        ),
-                                    ));
+                        match *result {
+                            Ok(outcome) => {
+                                let usage = outcome.usage;
+                                ui.info(format!(
+                                    "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
+                                    outcome.turns,
+                                    outcome.tool_calls,
+                                    usage.input_tokens,
+                                    usage.output_tokens
+                                ));
+                                match outcome.verified {
+                                    Some(false) => ui
+                                        .error("verification failed — the changes are not verified"),
+                                    Some(true) => ui.info("verified"),
+                                    None => {
+                                        if !outcome.changes.is_empty() {
+                                            ui.push(Entry::new(
+                                                EntryKind::Notice,
+                                                "",
+                                                format!(
+                                                    "{} file(s) changed; these changes are unverified",
+                                                    outcome.changes.len()
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(report) = &outcome.report {
+                                    for issue in &report.remaining {
+                                        ui.push(Entry::new(
+                                            EntryKind::Notice,
+                                            "",
+                                            format!("remaining: {issue}"),
+                                        ));
+                                    }
                                 }
                             }
-                        }
-                    }
-                    UiMsg::Done(Err(e)) => {
-                        ui.running.set(false);
-                        if e == "cancelled" {
-                            ui.push(Entry::new(EntryKind::Notice, "", "cancelled"));
-                        } else {
-                            ui.error(e);
+                            Err(e) => {
+                                if e == "cancelled" {
+                                    ui.push(Entry::new(EntryKind::Notice, "", "cancelled"));
+                                } else {
+                                    ui.error(e);
+                                }
+                            }
                         }
                     }
                     UiMsg::PlanDone(Ok(plan)) => {
@@ -553,6 +624,14 @@ fn main() -> opentui::Result<()> {
                             "",
                             report.render(),
                         ));
+                    }
+                    UiMsg::Review(Ok(report)) => {
+                        ui.running.set(false);
+                        ui.push(Entry::new(EntryKind::Review, "", report.render()));
+                    }
+                    UiMsg::Review(Err(e)) => {
+                        ui.running.set(false);
+                        ui.error(format!("review failed: {e}"));
                     }
                     UiMsg::Compacted(Ok(Some(outcome))) => {
                         ui.running.set(false);
@@ -782,8 +861,80 @@ fn apply_event(ui: &Ui, event: AgentEvent) {
             }
         }
         AgentEvent::Notice { text } => ui.push(Entry::new(EntryKind::Notice, "", text)),
+        AgentEvent::Subagent {
+            role,
+            status,
+            summary,
+        } => ui.push(Entry::new(
+            EntryKind::Notice,
+            "",
+            format!("subagent {role} {status}: {summary}"),
+        )),
         AgentEvent::Usage { .. } | AgentEvent::TurnEnd { .. } => {}
     }
+}
+
+fn collect_diff(session: &Session, only: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut paths: Vec<(String, String)> = session
+        .changes()
+        .into_iter()
+        .map(|change| (change.path, change.action))
+        .collect();
+    if let Some(only) = only {
+        paths.retain(|(path, _)| path.ends_with(only));
+        if paths.is_empty() {
+            paths.push((only.to_string(), "modified".into()));
+        }
+    }
+    for (path, action) in paths {
+        let rel = std::path::Path::new(&path)
+            .strip_prefix(&session.root)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| path.clone());
+        let diff =
+            harmus_core::git::diff(&session.cwd, false, Some(&rel), false).unwrap_or_default();
+        if !diff.trim().is_empty() {
+            out.push_str(&diff);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        } else if action == "created" || action == "updated" {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push_str(&format!("--- /dev/null\n+++ b/{rel}\n"));
+                for line in text.lines().take(2000) {
+                    out.push('+');
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    if out.trim().is_empty() {
+        out = harmus_core::git::diff(&session.cwd, false, only, false).unwrap_or_default();
+    }
+    harmus_core::util::truncate_str(&out, 200 * 1024).to_string()
+}
+
+fn spawn_review(tx: mpsc::Sender<UiMsg>, config: Config, session: Arc<Session>) {
+    std::thread::spawn(move || {
+        session.cancel.store(false, Ordering::Relaxed);
+        let result = (|| -> Result<harmus_core::review::ReviewReport, String> {
+            let resolved =
+                config.resolve_task_model(harmus_core::config::TaskKind::Review, None)?;
+            let provider = provider_for(&resolved);
+            harmus_core::review::review(
+                &config.project_root,
+                &config,
+                provider.as_ref(),
+                false,
+                &[],
+                "",
+                &session.cancel,
+            )
+        })();
+        let _ = tx.send(UiMsg::Review(result));
+    });
 }
 
 fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, prompt: String) {
@@ -791,7 +942,10 @@ fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, pr
         let event_tx = tx.clone();
         let approval_tx = tx.clone();
         let result = (|| -> Result<harmus_core::agent::TurnOutcome, String> {
-            let resolved = config.resolve_model(Some(&session.model_id()))?;
+            let resolved = config.resolve_task_model(
+                harmus_core::config::TaskKind::Implementation,
+                Some(&session.model_id()),
+            )?;
             session.set_context_window(config.context_window_for(&resolved));
             let provider = provider_for(&resolved);
             let mut hooks = AgentHooks {
@@ -821,7 +975,7 @@ fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, pr
                 &mut hooks,
             )
         })();
-        let _ = tx.send(UiMsg::Done(result));
+        let _ = tx.send(UiMsg::Done(Box::new(result)));
     });
 }
 
@@ -829,7 +983,10 @@ fn spawn_plan(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, go
     std::thread::spawn(move || {
         let event_tx = tx.clone();
         let result = (|| -> Result<Plan, String> {
-            let resolved = config.resolve_model(Some(&session.model_id()))?;
+            let resolved = config.resolve_task_model(
+                harmus_core::config::TaskKind::Planning,
+                Some(&session.model_id()),
+            )?;
             session.set_context_window(config.context_window_for(&resolved));
             let provider = provider_for(&resolved);
             let mut hooks = AgentHooks {
@@ -1038,6 +1195,43 @@ fn replay(footer: &SplitFooter, scrollback: &Scrollback, ui: &Ui, theme: &Theme)
                         scrollback.app(),
                         vec!["  ".fg(theme.accent), line.fg(theme.foreground)],
                     );
+                    if write_row(footer, scrollback, &row).is_err() {
+                        return;
+                    }
+                }
+            }
+            EntryKind::Diff => {
+                for line in entry.text.lines() {
+                    let color = if line.starts_with("+++") || line.starts_with("---") {
+                        theme.accent
+                    } else if line.starts_with('+') {
+                        theme.success
+                    } else if line.starts_with('-') {
+                        theme.error
+                    } else if line.starts_with("@@") {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    };
+                    let row = Text::new(scrollback.app(), vec![line.fg(color)]);
+                    if write_row(footer, scrollback, &row).is_err() {
+                        return;
+                    }
+                }
+            }
+            EntryKind::Review => {
+                for line in entry.text.lines() {
+                    let color = if line.contains("[high]") {
+                        theme.error
+                    } else if line.contains("[medium]") {
+                        theme.accent
+                    } else if line.contains("[low]") {
+                        theme.muted
+                    } else {
+                        theme.foreground
+                    };
+                    let row =
+                        Text::new(scrollback.app(), vec!["  ".fg(theme.muted), line.fg(color)]);
                     if write_row(footer, scrollback, &row).is_err() {
                         return;
                     }

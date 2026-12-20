@@ -63,6 +63,74 @@ impl Default for VerifySettings {
     }
 }
 
+/// A role that can be routed to a different model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    Planning,
+    Implementation,
+    Review,
+    Summarization,
+}
+
+impl TaskKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskKind::Planning => "planning",
+            TaskKind::Implementation => "implementation",
+            TaskKind::Review => "review",
+            TaskKind::Summarization => "summarization",
+        }
+    }
+}
+
+/// Optional per-task model assignments. Unset roles fall back to the
+/// session/default model, so a single-model configuration stays valid.
+#[derive(Debug, Clone, Default)]
+pub struct RoutingSettings {
+    pub planning: Option<String>,
+    pub implementation: Option<String>,
+    pub review: Option<String>,
+    pub summarization: Option<String>,
+}
+
+impl RoutingSettings {
+    pub fn for_task(&self, kind: TaskKind) -> Option<&str> {
+        match kind {
+            TaskKind::Planning => self.planning.as_deref(),
+            TaskKind::Implementation => self.implementation.as_deref(),
+            TaskKind::Review => self.review.as_deref(),
+            TaskKind::Summarization => self.summarization.as_deref(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.planning.is_none()
+            && self.implementation.is_none()
+            && self.review.is_none()
+            && self.summarization.is_none()
+    }
+}
+
+/// Experimental subagent delegation policy.
+#[derive(Debug, Clone)]
+pub struct SubagentSettings {
+    pub enabled: bool,
+    pub max_delegations: u32,
+    pub max_steps: u32,
+    pub allow_implementation: bool,
+}
+
+impl Default for SubagentSettings {
+    fn default() -> Self {
+        SubagentSettings {
+            enabled: false,
+            max_delegations: 2,
+            max_steps: 12,
+            allow_implementation: false,
+        }
+    }
+}
+
 /// Merged runtime configuration.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -93,6 +161,15 @@ pub struct Config {
     pub compact_keep_recent: usize,
     /// Verification policy.
     pub verify: VerifySettings,
+    /// Per-task model routing (planning, implementation, review,
+    /// summarization). Empty means one model for everything.
+    pub routing: RoutingSettings,
+    /// Experimental subagent policy.
+    pub subagents: SubagentSettings,
+    /// Wall-clock cap for one user request (0 disables the deadline).
+    pub turn_timeout_secs: u64,
+    /// Snapshot files before Harmus changes them.
+    pub checkpoints: bool,
     /// Project root (dir containing `.harmus`/`.harmusignore`/`.git`), else cwd.
     pub project_root: PathBuf,
 }
@@ -105,6 +182,7 @@ pub const DEFAULT_CONTEXT_WINDOW: u64 = 128_000;
 pub const DEFAULT_COMPACT_THRESHOLD: f64 = 0.75;
 pub const DEFAULT_COMPACT_KEEP_RECENT: usize = 8;
 pub const DEFAULT_MAX_REPEATED_CALLS: u32 = 3;
+pub const DEFAULT_TURN_TIMEOUT_SECS: u64 = 3600;
 
 impl Default for Config {
     fn default() -> Self {
@@ -124,6 +202,10 @@ impl Default for Config {
             compact_threshold: DEFAULT_COMPACT_THRESHOLD,
             compact_keep_recent: DEFAULT_COMPACT_KEEP_RECENT,
             verify: VerifySettings::default(),
+            routing: RoutingSettings::default(),
+            subagents: SubagentSettings::default(),
+            turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
+            checkpoints: true,
             project_root: PathBuf::new(),
         }
     }
@@ -168,6 +250,27 @@ impl Config {
         }
         if let Some(t) = parse_env_u64("HARMUS_CONTEXT_WINDOW") {
             cfg.context_window = Some(t.max(1000));
+        }
+        if let Some(t) = parse_env_u64("HARMUS_TURN_TIMEOUT") {
+            cfg.turn_timeout_secs = t.clamp(0, 86_400);
+        }
+        if let Some(m) = crate::util::env_prefixed("PLANNING_MODEL") {
+            cfg.routing.planning = Some(m);
+        }
+        if let Some(m) = crate::util::env_prefixed("IMPLEMENTATION_MODEL") {
+            cfg.routing.implementation = Some(m);
+        }
+        if let Some(m) = crate::util::env_prefixed("REVIEW_MODEL") {
+            cfg.routing.review = Some(m);
+        }
+        if let Some(m) = crate::util::env_prefixed("SUMMARIZATION_MODEL") {
+            cfg.routing.summarization = Some(m);
+        }
+        if env_flag("HARMUS_SUBAGENTS") {
+            cfg.subagents.enabled = true;
+        }
+        if env_flag("HARMUS_SUBAGENTS_ALLOW_IMPLEMENTATION") {
+            cfg.subagents.allow_implementation = true;
         }
         if env_flag("HARMUS_ALLOW_OUTSIDE_WORKSPACE") {
             cfg.allow_outside_workspace = true;
@@ -480,6 +583,47 @@ impl Config {
         };
         Ok(def)
     }
+
+    /// Resolve the model for a task role, falling back to the session model.
+    pub fn resolve_task_model(
+        &self,
+        kind: TaskKind,
+        fallback: Option<&str>,
+    ) -> Result<ResolvedModel, String> {
+        let requested = self
+            .routing
+            .for_task(kind)
+            .map(str::to_string)
+            .or_else(|| fallback.map(str::to_string))
+            .or_else(|| self.model.clone());
+        self.resolve_model(requested.as_deref())
+    }
+
+    /// Capabilities for a resolved model. These are inferred from the
+    /// provider kind and the model name; they are deliberately conservative.
+    pub fn capabilities_for(&self, resolved: &ResolvedModel) -> crate::types::ModelCapabilities {
+        let provider = resolved.def.id.as_str();
+        let model = resolved.model.to_lowercase();
+        let structured = matches!(provider, "openai" | "anthropic" | "google")
+            || model.contains("gpt-4")
+            || model.contains("gpt-5")
+            || model.contains("claude")
+            || model.contains("gemini");
+        let vision = model.contains("gpt-4o")
+            || model.contains("gpt-5")
+            || model.contains("claude")
+            || model.contains("gemini")
+            || model.contains("vision")
+            || model.contains("llava")
+            || model.contains("qwen2-vl");
+        crate::types::ModelCapabilities {
+            tools: resolved.def.tools_enabled(),
+            streaming: true,
+            structured_output: structured,
+            vision,
+            context: Some(self.context_window_for(resolved)),
+        }
+    }
 }
 
 /// A provider definition with the chosen model name.
@@ -602,6 +746,43 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
     if let Some(t) = obj.get("maxOutputTokens").and_then(Value::as_u64) {
         cfg.max_output_tokens = (t as u32).clamp(64, 1_000_000);
     }
+    if let Some(t) = obj.get("turnTimeout").and_then(Value::as_u64) {
+        cfg.turn_timeout_secs = t.clamp(0, 86_400);
+    }
+    if let Some(b) = obj.get("checkpoints").and_then(Value::as_bool) {
+        cfg.checkpoints = b;
+    }
+    if let Some(routing) = obj.get("routing").and_then(Value::as_object) {
+        if let Some(m) = routing.get("planning").and_then(Value::as_str) {
+            cfg.routing.planning = Some(m.to_string());
+        }
+        if let Some(m) = routing.get("implementation").and_then(Value::as_str) {
+            cfg.routing.implementation = Some(m.to_string());
+        }
+        if let Some(m) = routing.get("review").and_then(Value::as_str) {
+            cfg.routing.review = Some(m.to_string());
+        }
+        if let Some(m) = routing.get("summarization").and_then(Value::as_str) {
+            cfg.routing.summarization = Some(m.to_string());
+        }
+    }
+    if let Some(subagents) = obj.get("subagents").and_then(Value::as_object) {
+        if let Some(b) = subagents.get("enabled").and_then(Value::as_bool) {
+            cfg.subagents.enabled = b;
+        }
+        if let Some(n) = subagents.get("maxDelegations").and_then(Value::as_u64) {
+            cfg.subagents.max_delegations = (n as u32).clamp(0, 20);
+        }
+        if let Some(n) = subagents.get("maxSteps").and_then(Value::as_u64) {
+            cfg.subagents.max_steps = (n as u32).clamp(1, 100);
+        }
+        if let Some(b) = subagents
+            .get("allowImplementation")
+            .and_then(Value::as_bool)
+        {
+            cfg.subagents.allow_implementation = b;
+        }
+    }
     if let Some(b) = obj.get("allowDestructive").and_then(Value::as_bool) {
         cfg.allow_destructive = b;
     }
@@ -715,6 +896,25 @@ mod tests {
             .unwrap();
         assert_eq!(m.def.id, "openrouter");
         assert_eq!(m.model, "anthropic/claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn routing_selects_the_task_model_and_falls_back() {
+        let mut cfg = Config::default();
+        cfg.routing.planning = Some("mock/plan".into());
+        cfg.routing.review = Some("mock/echo".into());
+        let planning = cfg
+            .resolve_task_model(TaskKind::Planning, Some("mock/tools"))
+            .unwrap();
+        assert_eq!(planning.id(), "mock/plan");
+        let review = cfg
+            .resolve_task_model(TaskKind::Review, Some("mock/tools"))
+            .unwrap();
+        assert_eq!(review.id(), "mock/echo");
+        let implementation = cfg
+            .resolve_task_model(TaskKind::Implementation, Some("mock/tools"))
+            .unwrap();
+        assert_eq!(implementation.id(), "mock/tools");
     }
 
     #[test]

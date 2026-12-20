@@ -71,6 +71,10 @@ export function renderEvent(event: CoreEvent): string | null {
                         return event.ok ? green(`✓ ${event.summary}`) : red(`✗ ${event.summary}`);
                 case "notice":
                         return dim(`· ${event.text}`);
+                case "subagent":
+                        return dim(
+                                `# subagent ${event.role ?? "?"} ${event.status ?? ""}: ${event.summary ?? ""}`.trimEnd(),
+                        );
                 default:
                         return null;
         }
