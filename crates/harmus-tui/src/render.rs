@@ -11,6 +11,7 @@ pub enum StyleKey {
     Success,
     Error,
     String,
+    SearchMatch,
     Code,
     CodeBlock,
     Bold,
@@ -40,13 +41,46 @@ pub struct StyledLine {
 }
 
 impl StyledLine {
-    #[cfg(test)]
     pub fn text(&self) -> String {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
     pub fn char_count(&self) -> usize {
         self.spans.iter().map(|s| s.text.chars().count()).sum()
+    }
+
+    /// Marks every occurrence of `query`, case-insensitively, for display.
+    pub fn highlight(&self, query: &str) -> StyledLine {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return self.clone();
+        }
+        let mut out = StyledLine::default();
+        for span in &self.spans {
+            let lower = span.text.to_lowercase();
+            // Lowercasing can change byte length; only index when the bytes
+            // line up so a highlight can never split a UTF-8 character.
+            if lower.len() != span.text.len() {
+                out.push(span.text.clone(), span.style);
+                continue;
+            }
+            let mut start = 0;
+            while let Some(found) = lower[start..].find(&needle) {
+                let begin = start + found;
+                let end = begin + needle.len();
+                if let Some(piece) = span.text.get(start..begin) {
+                    out.push(piece, span.style);
+                }
+                if let Some(piece) = span.text.get(begin..end) {
+                    out.push(piece, StyleKey::SearchMatch);
+                }
+                start = end;
+            }
+            if let Some(tail) = span.text.get(start..) {
+                out.push(tail, span.style);
+            }
+        }
+        out
     }
 
     /// A line holding one run.
@@ -1281,6 +1315,31 @@ mod tests {
         assert!(line.spans.iter().any(|span| span.style == StyleKey::Accent));
         let line = renderer.push_line("    // unfinished");
         assert!(line.spans.iter().any(|span| span.style == StyleKey::Muted));
+    }
+
+    #[test]
+    fn search_highlight_marks_matches_without_changing_text() {
+        let line = StyledLine::plain("alpha BETA gamma", StyleKey::Text);
+        let highlighted = line.highlight("beta");
+        assert_eq!(highlighted.text(), "alpha BETA gamma");
+        assert_eq!(
+            highlighted
+                .spans
+                .iter()
+                .find(|span| span.text == "BETA")
+                .map(|span| span.style),
+            Some(StyleKey::SearchMatch)
+        );
+        assert_eq!(line.highlight("missing").text(), "alpha BETA gamma");
+        let unicode = StyledLine::plain("İstanbul café", StyleKey::Text);
+        assert_eq!(unicode.highlight("stan").text(), "İstanbul café");
+        let cafe = StyledLine::plain("café au lait", StyleKey::Text);
+        assert_eq!(cafe.highlight("café").text(), "café au lait");
+        assert!(cafe
+            .highlight("café")
+            .spans
+            .iter()
+            .any(|span| span.style == StyleKey::SearchMatch));
     }
 
     #[test]

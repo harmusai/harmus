@@ -212,6 +212,11 @@ pub(crate) fn incomplete_stream(provider: &str) -> String {
     format!("{provider} stream ended without a response (interrupted connection or empty completion); retry the request")
 }
 
+/// A consistent error for streams that delivered content but never finished.
+pub(crate) fn interrupted_stream(provider: &str) -> String {
+    format!("{provider} stream ended before completion (interrupted connection)")
+}
+
 /// Probe whether a local OpenAI-compatible runtime answers at `base`.
 pub fn probe_local(base: &str) -> bool {
     let url = format!("{}/models", base.trim_end_matches('/'));
@@ -300,6 +305,7 @@ pub(crate) fn openai_tool(spec: &ToolSpec) -> Value {
 pub(crate) struct SseLines<R: std::io::BufRead> {
     reader: R,
     data_prefix: &'static str,
+    done: bool,
 }
 
 impl<R: std::io::BufRead> SseLines<R> {
@@ -307,7 +313,13 @@ impl<R: std::io::BufRead> SseLines<R> {
         SseLines {
             reader,
             data_prefix,
+            done: false,
         }
+    }
+
+    /// Whether the stream ended with an explicit `[DONE]` marker.
+    pub fn done(&self) -> bool {
+        self.done
     }
 }
 
@@ -324,6 +336,7 @@ impl<R: std::io::BufRead> Iterator for SseLines<R> {
                     if let Some(data) = trimmed.strip_prefix(self.data_prefix) {
                         let data = data.strip_prefix(' ').unwrap_or(data);
                         if data == "[DONE]" {
+                            self.done = true;
                             return None;
                         }
                         return Some(Ok(data.to_string()));
@@ -339,6 +352,14 @@ impl<R: std::io::BufRead> Iterator for SseLines<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sse_lines_reports_the_done_marker() {
+        let mut lines = SseLines::new(std::io::Cursor::new("data: one\n\ndata: [DONE]\n"), "data:");
+        assert_eq!(lines.next().unwrap().unwrap(), "one");
+        assert!(lines.next().is_none());
+        assert!(lines.done());
+    }
 
     #[test]
     fn parses_plain_tool_arguments() {

@@ -32,9 +32,6 @@ pub enum EntryKind {
     Verification {
         ok: bool,
     },
-    Search {
-        match_line: usize,
-    },
 }
 
 /// One matching line in the conversation.
@@ -44,6 +41,8 @@ pub struct SearchHit {
     pub role: &'static str,
     /// One-based line number inside the entry.
     pub line: usize,
+    /// Absolute rendered row, used to scroll to the match.
+    pub row: usize,
     pub before: Option<String>,
     pub text: String,
     pub after: Option<String>,
@@ -249,24 +248,6 @@ impl Entry {
                     .map(|line| StyledLine::plain(mark, style).with_suffix(line, style))
                     .collect()
             }
-            EntryKind::Search { match_line } => {
-                let mut lines = vec![StyledLine::plain("  ", StyleKey::Muted)
-                    .with_suffix(self.label.clone(), StyleKey::Accent)];
-                for (index, line) in self.text.lines().enumerate() {
-                    if index == *match_line {
-                        lines.push(
-                            StyledLine::plain("  › ", StyleKey::Accent)
-                                .with_suffix(line, StyleKey::Text),
-                        );
-                    } else {
-                        lines.push(
-                            StyledLine::plain("    ", StyleKey::Muted)
-                                .with_suffix(line, StyleKey::Muted),
-                        );
-                    }
-                }
-                lines
-            }
         }
     }
 }
@@ -307,6 +288,7 @@ pub struct Transcript {
     entries: Vec<Entry>,
     committed: usize,
     expand_all: bool,
+    revision: u64,
     /// Leading entries that survive `load` and `clear` (the banner).
     header: usize,
     /// Entries produced while a message is streaming. They are inserted after
@@ -324,8 +306,17 @@ impl Transcript {
         self.entries.len()
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn bump(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn toggle_expand(&mut self) -> bool {
         self.expand_all = !self.expand_all;
+        self.bump();
         self.expand_all
     }
 
@@ -334,6 +325,7 @@ impl Transcript {
         self.entries.truncate(header);
         self.deferred.clear();
         self.committed = 0;
+        self.bump();
     }
 
     /// Marks the current entries as the banner that `load` and `clear` keep.
@@ -348,6 +340,7 @@ impl Transcript {
         self.entries.extend(entries);
         self.deferred.clear();
         self.committed = 0;
+        self.bump();
     }
 
     fn streaming(&self) -> bool {
@@ -373,6 +366,7 @@ impl Transcript {
             self.header = self.header.saturating_sub(excess);
         }
         self.entries.push(entry);
+        self.bump();
     }
 
     pub fn begin_assistant(&mut self) {
@@ -401,6 +395,7 @@ impl Transcript {
                 }
             }
         }
+        self.bump();
     }
 
     pub fn finalize_stream(&mut self) {
@@ -412,6 +407,7 @@ impl Transcript {
             for entry in std::mem::take(&mut self.deferred) {
                 self.push_raw(entry);
             }
+            self.bump();
         }
     }
 
@@ -455,46 +451,55 @@ impl Transcript {
                 error,
                 done: true,
             };
+            self.bump();
             return;
         }
         self.push(Entry::tool(name, "", output, error, true));
     }
 
-    /// Finds matching user and assistant lines, with one line of context.
-    pub fn search(&self, query: &str) -> SearchResults {
+    /// Finds matching user and assistant rows, with one line of context.
+    /// Rows are the same wrapped rows the viewport draws, so a hit can be
+    /// scrolled into view and highlighted.
+    pub fn search(&self, query: &str, width: usize) -> SearchResults {
         const MAX_HITS: usize = 200;
         let needle = query.trim().to_lowercase();
         if needle.is_empty() {
             return SearchResults::default();
         }
         let mut results = SearchResults::default();
+        let mut base_row = 0;
         for (entry, item) in self.entries.iter().enumerate() {
+            let lines = item.lines(self.expand_all);
+            let texts: Vec<String> = lines.iter().map(|line| line.text()).collect();
             let role = match item.kind {
-                EntryKind::User => "you",
-                EntryKind::Assistant => "assistant",
-                _ => continue,
+                EntryKind::User => Some("you"),
+                EntryKind::Assistant => Some("assistant"),
+                _ => None,
             };
-            let lines: Vec<&str> = item.text.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                if !line.to_lowercase().contains(&needle) {
-                    continue;
+            let mut row = base_row;
+            for (index, text) in texts.iter().enumerate() {
+                if let Some(role) = role {
+                    if text.to_lowercase().contains(&needle) {
+                        if results.hits.len() == MAX_HITS {
+                            results.truncated = true;
+                            return results;
+                        }
+                        results.hits.push(SearchHit {
+                            entry,
+                            role,
+                            line: index + 1,
+                            row,
+                            before: index
+                                .checked_sub(1)
+                                .and_then(|before| texts.get(before).cloned()),
+                            text: text.clone(),
+                            after: texts.get(index + 1).cloned(),
+                        });
+                    }
                 }
-                if results.hits.len() == MAX_HITS {
-                    results.truncated = true;
-                    return results;
-                }
-                results.hits.push(SearchHit {
-                    entry,
-                    role,
-                    line: index + 1,
-                    before: index
-                        .checked_sub(1)
-                        .and_then(|before| lines.get(before))
-                        .map(|line| (*line).to_string()),
-                    text: (*line).to_string(),
-                    after: lines.get(index + 1).map(|line| (*line).to_string()),
-                });
+                row += wrap_line(lines[index].clone(), width).len();
             }
+            base_row = row;
         }
         results
     }
@@ -576,6 +581,7 @@ impl Transcript {
 
     /// Replays into a screen with `visible` rows. A short transcript is
     /// bottom-aligned above the footer.
+    #[cfg(test)]
     pub fn replay_padded(&mut self, width: usize, visible: usize) -> Vec<StyledLine> {
         let mut rows = self.replay(width);
         if visible <= rows.len() {
@@ -803,37 +809,25 @@ mod tests {
         transcript.push(Entry::new(EntryKind::Assistant, "", "Gamma BETA\nlast"));
         transcript.push(Entry::tool("bash", "echo beta", "beta", false, true));
 
-        let results = transcript.search("beta");
+        let results = transcript.search("beta", 80);
         assert_eq!(results.hits.len(), 2);
         assert_eq!(results.hits[0].role, "you");
-        assert_eq!(results.hits[0].line, 2);
-        assert_eq!(results.hits[0].before.as_deref(), Some("alpha"));
-        assert_eq!(results.hits[0].text, "beta line");
+        assert_eq!(results.hits[0].line, 3);
+        assert_eq!(results.hits[0].row, 2);
+        assert_eq!(results.hits[0].before.as_deref(), Some("› alpha"));
+        assert_eq!(results.hits[0].text, "  beta line");
         assert_eq!(results.hits[1].role, "assistant");
         assert_eq!(results.hits[1].line, 1);
-        assert_eq!(results.hits[1].after.as_deref(), Some("last"));
+        assert_eq!(results.hits[1].row, 3);
+        assert_eq!(results.hits[1].after.as_deref(), Some("  last"));
     }
 
     #[test]
     fn search_handles_empty_and_missing_queries() {
         let mut transcript = Transcript::new();
         transcript.push(Entry::new(EntryKind::User, "", "hello"));
-        assert!(transcript.search("").hits.is_empty());
-        assert!(transcript.search("missing").hits.is_empty());
-    }
-
-    #[test]
-    fn search_entry_marks_the_matching_line() {
-        let entry = Entry::new(
-            EntryKind::Search { match_line: 1 },
-            "find \"x\" · 1 of 1 · you line 2",
-            "before\nmatch\nafter",
-        );
-        let rows = flat(&entry.lines(false));
-        assert_eq!(rows[0], "  find \"x\" · 1 of 1 · you line 2");
-        assert_eq!(rows[1], "    before");
-        assert_eq!(rows[2], "  › match");
-        assert_eq!(rows[3], "    after");
+        assert!(transcript.search("", 80).hits.is_empty());
+        assert!(transcript.search("missing", 80).hits.is_empty());
     }
 
     #[test]

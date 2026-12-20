@@ -161,8 +161,10 @@ impl Provider for AnthropicProvider {
         let mut tool_id = String::new();
         let mut tool_name = String::new();
         let mut tool_json = String::new();
+        let mut finished = false;
+        let mut sse = super::SseLines::new(reader, "data:");
 
-        for item in super::SseLines::new(reader, "data:") {
+        for item in &mut sse {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -249,6 +251,9 @@ impl Provider for AnthropicProvider {
                         .unwrap_or(0);
                     turn.usage.output_tokens = usage;
                 }
+                "message_stop" => {
+                    finished = true;
+                }
                 "error" => {
                     let msg = v
                         .pointer("/error/message")
@@ -261,6 +266,14 @@ impl Provider for AnthropicProvider {
                 }
                 _ => {}
             }
+        }
+        let interrupted = !finished
+            && !sse.done()
+            && (!turn.text.is_empty()
+                || !turn.tool_calls.is_empty()
+                || turn.usage.input_tokens > 0);
+        if interrupted {
+            return Err(super::interrupted_stream("anthropic"));
         }
         if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
             return Err(super::incomplete_stream("anthropic"));

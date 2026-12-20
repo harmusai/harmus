@@ -82,6 +82,20 @@ struct Ui {
     /// A cleared turn still finishing: its events must not repopulate the view.
     discard: Rc<Cell<bool>>,
     search: Rc<RefCell<Option<SearchState>>>,
+    /// Whether new output should follow the bottom of the transcript.
+    scroll_follow: Rc<Cell<bool>>,
+    /// First visible rendered row when the user has scrolled away from the bottom.
+    scroll_top: Rc<Cell<usize>>,
+    /// Rendered rows at the last scroll measurement.
+    scroll_total: Rc<Cell<usize>>,
+    /// Rendered rows, reused across scroll steps until the transcript changes.
+    rows_cache: Rc<RefCell<Option<RowCache>>>,
+}
+
+struct RowCache {
+    width: usize,
+    revision: u64,
+    rows: Rc<Vec<StyledLine>>,
 }
 
 #[derive(Clone)]
@@ -90,6 +104,8 @@ struct SearchState {
     hits: Vec<SearchHit>,
     index: usize,
     truncated: bool,
+    saved_follow: bool,
+    saved_top: usize,
 }
 
 impl Ui {
@@ -113,6 +129,10 @@ impl Ui {
             cancel_at: Rc::new(Cell::new(None)),
             discard: Rc::new(Cell::new(false)),
             search: Rc::new(RefCell::new(None)),
+            scroll_follow: Rc::new(Cell::new(true)),
+            scroll_top: Rc::new(Cell::new(0)),
+            scroll_total: Rc::new(Cell::new(0)),
+            rows_cache: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -158,8 +178,16 @@ impl Ui {
         }
         self.transcript.borrow_mut().clear();
         *self.search.borrow_mut() = None;
+        self.reset_scroll();
         self.dirty.set(true);
         running
+    }
+
+    fn reset_scroll(&self) {
+        self.scroll_follow.set(true);
+        self.scroll_top.set(0);
+        self.scroll_total.set(0);
+        *self.rows_cache.borrow_mut() = None;
     }
 
     fn accepts_events(&self) -> bool {
@@ -359,7 +387,7 @@ fn main() -> opentui::Result<()> {
         ..AppOptions::default()
     };
     options.host.split_footer = Some(FOOTER_HEIGHT);
-    options.host.terminal.mouse = MouseTracking::Off;
+    options.host.terminal.mouse = MouseTracking::Buttons;
     let app = stage("cannot initialize the terminal", App::new(options))?;
     let theme = app.theme();
     let footer = SplitFooter::of(app.session()).expect("the app runs in a split footer");
@@ -435,6 +463,7 @@ fn main() -> opentui::Result<()> {
         .transcript
         .borrow_mut()
         .flush(content_width(&state));
+    state.ui.scroll_total.set(banner_rows.len());
     stage(
         "cannot write the transcript",
         write_rows(&state, banner_rows),
@@ -488,6 +517,8 @@ fn main() -> opentui::Result<()> {
                     // Keep the approval pending and treat this as the next
                     // prompt, not as a silent denial.
                     *st.ui.approval.borrow_mut() = Some((request, reply));
+                    st.history.borrow_mut().push(&line);
+                    st.history.borrow_mut().reset();
                     *st.ui.queued.borrow_mut() = Some(line);
                     st.prompt.set_text("");
                     refresh_detail(&st);
@@ -499,13 +530,25 @@ fn main() -> opentui::Result<()> {
                 st.prompt.set_text("");
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
+                // A command reports in the transcript. Reveal its output and
+                // leave find mode, except for /find itself.
+                if line.split_whitespace().next() != Some("/find") {
+                    *st.ui.search.borrow_mut() = None;
+                    if !st.ui.scroll_follow.get() {
+                        st.ui.scroll_follow.set(true);
+                        st.ui.request_replay();
+                    }
+                }
                 handle_command(cx, &st, line);
+                refresh_detail(&st);
                 schedule(cx.app(), &st);
                 return;
             }
             if st.ui.running.get() {
                 // Keep the text instead of discarding it: it runs when the
                 // current turn finishes.
+                st.history.borrow_mut().push(&line);
+                st.history.borrow_mut().reset();
                 *st.ui.queued.borrow_mut() = Some(line);
                 st.prompt.set_text("");
                 refresh_detail(&st);
@@ -559,6 +602,12 @@ fn main() -> opentui::Result<()> {
                 {
                     // The turn ended while Esc was in flight; do not quit on it.
                     st.ui.cancel_at.set(None);
+                } else if may_clear_draft
+                    && st.prompt.text().trim().is_empty()
+                    && st.ui.search.borrow().is_some()
+                {
+                    clear_search(&st);
+                    schedule(cx.app(), &st);
                 } else if may_clear_draft && !st.prompt.text().trim().is_empty() {
                     st.prompt.set_text("");
                     st.history.borrow_mut().reset();
@@ -568,12 +617,36 @@ fn main() -> opentui::Result<()> {
                     cx.quit();
                 }
                 cx.stop_propagation();
+            } else if key.matches("pageup") {
+                scroll_page(&st, false);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if key.matches("pagedown") {
+                scroll_page(&st, true);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if st.prompt.text().trim().is_empty()
+                && (key.matches("home") || key.matches("ctrl+home"))
+            {
+                scroll_home(&st);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if st.prompt.text().trim().is_empty()
+                && (key.matches("end") || key.matches("ctrl+end"))
+            {
+                scroll_end(&st);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
             } else if key.matches("ctrl+l") {
                 st.ui.request_replay();
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+o") {
                 st.ui.transcript.borrow_mut().toggle_expand();
+                refresh_search(&st);
+                if st.ui.search.borrow().is_some() {
+                    show_search_hit(&st);
+                }
                 st.ui.request_replay();
                 refresh_detail(&st);
                 schedule(cx.app(), &st);
@@ -604,7 +677,30 @@ fn main() -> opentui::Result<()> {
         let st = state.clone();
         app.on_resize(move |cx, _width, _height| {
             apply_layout(&st);
+            refresh_search(&st);
+            if st.ui.search.borrow().is_some() {
+                show_search_hit(&st);
+            }
             st.ui.defer_replay(Instant::now() + REPLAY_DEBOUNCE);
+            schedule(cx.app(), &st);
+        });
+    }
+
+    // The wheel scrolls the transcript when the pointer is above the footer.
+    {
+        let st = state.clone();
+        app.on_mouse(move |cx, event| {
+            let delta = match event.kind {
+                MouseEventKind::ScrollUp => -3,
+                MouseEventKind::ScrollDown => 3,
+                _ => return,
+            };
+            let (_, height) = st.footer.terminal_size();
+            let top = height.saturating_sub(st.footer.footer_height());
+            if event.y >= top {
+                return;
+            }
+            scroll_lines(&st, delta);
             schedule(cx.app(), &st);
         });
     }
@@ -627,7 +723,12 @@ fn start_turn(app: &App, st: &AppState, text: String) {
     st.session.borrow().cancel.store(false, Ordering::Relaxed);
     st.ui.discard.set(false);
     *st.ui.search.borrow_mut() = None;
+    let scrolled = !st.ui.scroll_follow.get();
     st.ui.push(Entry::new(EntryKind::User, "", text.clone()));
+    if scrolled {
+        st.ui.reset_scroll();
+        st.ui.request_replay();
+    }
     st.ui.running.set(true);
     st.ui.set_activity(None);
     st.ui.cancel_at.set(None);
@@ -800,15 +901,26 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     }
 
     let width = content_width(st);
-    let rows = st.ui.transcript.borrow_mut().flush(width);
-    if !rows.is_empty() {
-        if let Err(error) = write_rows(st, rows) {
-            cx.fail(error);
-            return;
+    if st.ui.scroll_follow.get() {
+        let rows = st.ui.transcript.borrow_mut().flush(width);
+        if !rows.is_empty() {
+            if let Err(error) = write_rows(st, rows) {
+                cx.fail(error);
+                return;
+            }
+            changed = true;
         }
-        changed = true;
     }
     st.ui.dirty.set(false);
+
+    if changed && !st.ui.scroll_follow.get() && !st.ui.running.get() {
+        // The turn ended while the view was scrolled: refresh the row count
+        // without moving the viewport.
+        let total = ensure_rows(st, content_width(st)).len();
+        st.ui.scroll_total.set(total);
+        refresh_search(st);
+        refresh_detail(st);
+    }
 
     if st.ui.pending.get() > 0 && st.ui.pending_until.get().is_some_and(|until| now >= until) {
         // A worker never reported back; stop waiting for it.
@@ -876,6 +988,14 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
                     st.ui.notice(format!("remaining: {issue}"));
                 }
             }
+            if outcome.verified == Some(false)
+                || outcome
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| !report.remaining.is_empty())
+            {
+                reveal_transcript(st);
+            }
             true
         }
         Err(error) => {
@@ -884,6 +1004,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
                 st.ui.notice("cancelled");
             } else {
                 st.ui.error(error);
+                reveal_transcript(st);
             }
             false
         }
@@ -909,6 +1030,7 @@ fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>
             *st.ui.search.borrow_mut() = None;
             let entries = transcript_entries(&resumed);
             st.ui.transcript.borrow_mut().load(entries);
+            st.ui.reset_scroll();
             st.ui.info(format!(
                 "resumed session {} — {}",
                 resumed.id,
@@ -1188,6 +1310,10 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
         }
         "/expand" => {
             let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+            refresh_search(st);
+            if st.ui.search.borrow().is_some() {
+                show_search_hit(st);
+            }
             st.ui.request_replay();
             st.ui.notice(if expanded {
                 "tool output expanded"
@@ -1218,8 +1344,7 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 }
             } else if !literal && query == "clear" {
                 if st.ui.search.borrow().is_some() {
-                    *st.ui.search.borrow_mut() = None;
-                    st.ui.notice("search cleared");
+                    clear_search(st);
                 } else {
                     st.ui.error("no active search — /find <text>");
                 }
@@ -1283,13 +1408,21 @@ fn apply_layout(st: &AppState) {
     refresh_detail(st);
 }
 
-/// Keeps the footer hint in step with the turn, the approval prompt, and the
-/// draft. A hint that names a key the current state ignores is worse than no
-/// hint at all.
 fn start_search(st: &AppState, query: &str) {
-    let results = st.ui.transcript.borrow().search(query);
+    let (saved_follow, saved_top) = {
+        let search = st.ui.search.borrow();
+        search
+            .as_ref()
+            .map(|search| (search.saved_follow, search.saved_top))
+            .unwrap_or_else(|| (st.ui.scroll_follow.get(), st.ui.scroll_top.get()))
+    };
+    let results = st.ui.transcript.borrow().search(query, content_width(st));
     if results.hits.is_empty() {
         *st.ui.search.borrow_mut() = None;
+        if !st.ui.scroll_follow.get() {
+            st.ui.scroll_follow.set(true);
+            st.ui.request_replay();
+        }
         st.ui.notice(format!("no matches for \"{query}\""));
         return;
     }
@@ -1298,16 +1431,22 @@ fn start_search(st: &AppState, query: &str) {
         hits: results.hits,
         index: 0,
         truncated: results.truncated,
+        saved_follow,
+        saved_top,
     });
     show_search_hit(st);
 }
 
 fn search_step(st: &AppState, forward: bool) {
+    refresh_search(st);
     let Some(mut search) = st.ui.search.borrow_mut().take() else {
         st.ui.error("no active search — /find <text>");
         return;
     };
     let count = search.hits.len();
+    if count == 0 {
+        return;
+    }
     search.index = if forward {
         (search.index + 1) % count
     } else {
@@ -1318,7 +1457,7 @@ fn search_step(st: &AppState, forward: bool) {
 }
 
 fn show_search_hit(st: &AppState) {
-    let (label, text, match_line) = {
+    let row = {
         let search = st.ui.search.borrow();
         let Some(search) = search.as_ref() else {
             return;
@@ -1326,29 +1465,52 @@ fn show_search_hit(st: &AppState) {
         let Some(hit) = search.hits.get(search.index) else {
             return;
         };
-        let more = if search.truncated { "+" } else { "" };
-        let label = format!(
-            "find \"{}\" · {} of {}{} · {} line {}",
-            search.query,
-            search.index + 1,
-            search.hits.len(),
-            more,
-            hit.role,
-            hit.line
-        );
-        let mut lines = Vec::new();
-        if let Some(before) = &hit.before {
-            lines.push(before.clone());
-        }
-        let match_line = lines.len();
-        lines.push(hit.text.clone());
-        if let Some(after) = &hit.after {
-            lines.push(after.clone());
-        }
-        (label, lines.join("\n"), match_line)
+        hit.row
     };
-    st.ui
-        .push(Entry::new(EntryKind::Search { match_line }, label, text));
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    let max_top = total.saturating_sub(visible);
+    let top = row.saturating_sub(visible / 2).min(max_top);
+    st.ui.scroll_follow.set(false);
+    st.ui.scroll_top.set(top);
+    st.ui.scroll_total.set(total);
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn refresh_search(st: &AppState) {
+    let Some(mut search) = st.ui.search.borrow_mut().take() else {
+        return;
+    };
+    let results = st
+        .ui
+        .transcript
+        .borrow()
+        .search(&search.query, content_width(st));
+    if results.hits.is_empty() {
+        st.ui.scroll_follow.set(search.saved_follow);
+        st.ui.scroll_top.set(search.saved_top);
+        st.ui.scroll_total.set(0);
+        st.ui.request_replay();
+        return;
+    }
+    search.index = search.index.min(results.hits.len() - 1);
+    search.hits = results.hits;
+    search.truncated = results.truncated;
+    *st.ui.search.borrow_mut() = Some(search);
+}
+
+fn clear_search(st: &AppState) {
+    let Some(search) = st.ui.search.borrow_mut().take() else {
+        return;
+    };
+    st.ui.scroll_follow.set(search.saved_follow);
+    st.ui.scroll_top.set(search.saved_top);
+    st.ui.scroll_total.set(0);
+    st.ui.request_replay();
+    st.ui.notice("search cleared");
+    refresh_detail(st);
 }
 
 fn search_detail(st: &AppState, width: u16) -> Option<String> {
@@ -1365,15 +1527,64 @@ fn search_detail(st: &AppState, width: u16) -> Option<String> {
             truncate_chars(&one_line(&hit.text), room.max(8))
         ))
     } else {
+        let more = if search.truncated { "+" } else { "" };
         Some(format!(
-            " find \"{}\" · {}/{} · /find next · /find prev · /find clear",
+            " find \"{}\" · {}/{}{} · /find next · /find prev · /find clear",
             search.query,
             search.index + 1,
-            search.hits.len()
+            search.hits.len(),
+            more
         ))
     }
 }
 
+fn scroll_percent(st: &AppState) -> Option<usize> {
+    if st.ui.scroll_follow.get() {
+        return None;
+    }
+    let total = st.ui.scroll_total.get();
+    if total == 0 {
+        return None;
+    }
+    let visible = visible_rows(st);
+    if visible == 0 || total <= visible {
+        return None;
+    }
+    let top = st.ui.scroll_top.get().min(total);
+    let end = (top + visible).min(total);
+    Some(end.saturating_mul(100) / total)
+}
+
+fn scroll_detail(st: &AppState, width: u16) -> Option<String> {
+    if st.ui.scroll_follow.get() {
+        return None;
+    }
+    let total = st.ui.scroll_total.get();
+    if total == 0 {
+        return None;
+    }
+    let visible = visible_rows(st);
+    if visible == 0 || total <= visible {
+        return None;
+    }
+    let top = st.ui.scroll_top.get().min(total);
+    let end = (top + visible).min(total);
+    let percent = end.saturating_mul(100) / total;
+    if width < 56 {
+        Some(format!(" ↑ {percent}% · PgUp/PgDn · End"))
+    } else {
+        Some(format!(
+            " rows {}-{} of {} · PgUp/PgDn · Home/End",
+            top + 1,
+            end.max(top + 1),
+            total
+        ))
+    }
+}
+
+/// Keeps the footer hint in step with the turn, the approval prompt, and the
+/// draft. A hint that names a key the current state ignores is worse than no
+/// hint at all.
 fn refresh_detail(st: &AppState) {
     let width = st.footer.terminal_size().0;
     let approval = st.ui.approval.borrow().clone();
@@ -1406,6 +1617,11 @@ fn refresh_detail(st: &AppState) {
             }
         } else if let Some(text) = search_detail(st, width) {
             text
+        } else if let Some(mut text) = scroll_detail(st, width) {
+            if !st.prompt.text().trim().is_empty() {
+                text.push_str(" · Enter queues");
+            }
+            text
         } else if width < 34 {
             " Esc cancels".to_string()
         } else if width < 56 {
@@ -1414,14 +1630,19 @@ fn refresh_detail(st: &AppState) {
             RUNNING_DETAIL.to_string()
         }
     } else if !st.prompt.text().trim().is_empty() {
+        let scroll = scroll_percent(st)
+            .map(|percent| format!(" · ↑ {percent}%"))
+            .unwrap_or_default();
         if width < 34 {
-            " Esc clears · Enter sends".to_string()
+            format!(" Esc clears · Enter sends{scroll}")
         } else if width < 56 {
-            " Enter sends · Ctrl+J · Esc clears".to_string()
+            format!(" Enter sends · Ctrl+J · Esc clears{scroll}")
         } else {
-            DRAFT_DETAIL.to_string()
+            format!("{DRAFT_DETAIL}{scroll}")
         }
     } else if let Some(text) = search_detail(st, width) {
+        text
+    } else if let Some(text) = scroll_detail(st, width) {
         text
     } else if width < 34 {
         IDLE_DETAIL_TINY.to_string()
@@ -1453,15 +1674,82 @@ fn visible_rows(st: &AppState) -> usize {
     }
 }
 
+fn ensure_rows(st: &AppState, width: usize) -> Rc<Vec<StyledLine>> {
+    let revision = st.ui.transcript.borrow().revision();
+    if let Some(cache) = st.ui.rows_cache.borrow().as_ref() {
+        if cache.width == width && cache.revision == revision {
+            return Rc::clone(&cache.rows);
+        }
+    }
+    let rows = Rc::new(st.ui.transcript.borrow_mut().replay(width));
+    *st.ui.rows_cache.borrow_mut() = Some(RowCache {
+        width,
+        revision,
+        rows: Rc::clone(&rows),
+    });
+    rows
+}
+
 fn replay(st: &AppState) -> opentui::Result<()> {
+    let width = content_width(st);
+    let old_total = st.ui.scroll_total.get();
+    let old_top = st.ui.scroll_top.get();
+    let rows = ensure_rows(st, width);
+    let visible = visible_rows(st);
+    let total = rows.len();
+    let follow = st.ui.scroll_follow.get();
+    let top = if follow {
+        total.saturating_sub(visible)
+    } else {
+        old_top
+            .saturating_mul(total)
+            .checked_div(old_total)
+            .unwrap_or(old_top)
+    };
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_top.set(top.min(total.saturating_sub(visible)));
+    write_viewport(st, &rows, follow, visible)
+}
+
+fn write_viewport(
+    st: &AppState,
+    rows: &[StyledLine],
+    follow: bool,
+    visible: usize,
+) -> opentui::Result<()> {
+    if visible == 0 {
+        return Ok(());
+    }
+    let total = rows.len();
+    let max_top = total.saturating_sub(visible);
+    let top = if follow {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let mut window = Vec::with_capacity(visible);
+    if total < visible {
+        let padding = visible - total;
+        if follow {
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+            window.extend(rows.iter().cloned());
+        } else {
+            window.extend(rows.iter().cloned());
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+        }
+    } else {
+        window.extend(rows[top..top + visible].iter().cloned());
+    }
+    if let Some(search) = st.ui.search.borrow().as_ref() {
+        for line in &mut window {
+            *line = line.highlight(&search.query);
+        }
+    }
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_top.set(top);
     // Best effort: before the terminal is writable there is nothing to clear.
     let _ = st.footer.reset_for_replay(true);
-    let rows = st
-        .ui
-        .transcript
-        .borrow_mut()
-        .replay_padded(content_width(st), visible_rows(st));
-    if rows.is_empty() {
+    if window.is_empty() {
         // The reset cleared the screen. A zero-row snapshot asks the footer to
         // paint again; without it an empty transcript would stay blank.
         let view = View::new(st.scrollback.app());
@@ -1472,8 +1760,99 @@ fn replay(st: &AppState) -> opentui::Result<()> {
         let snapshot = st.scrollback.snapshot(&view, options)?;
         st.footer.write(snapshot)
     } else {
-        write_rows(st, rows)
+        write_rows(st, window)
     }
+}
+
+/// A failed turn or an unverified result needs to be seen even if the user was
+/// reading scrollback while it ran.
+fn reveal_transcript(st: &AppState) {
+    if !st.ui.scroll_follow.get() {
+        st.ui.scroll_follow.set(true);
+        st.ui.request_replay();
+    }
+}
+
+fn scroll_page(st: &AppState, down: bool) {
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    let max_top = total - visible;
+    let current = if st.ui.scroll_follow.get() {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let next = if down {
+        (current + visible).min(max_top)
+    } else {
+        current.saturating_sub(visible)
+    };
+    let follow = down && next >= max_top;
+    st.ui.scroll_follow.set(follow);
+    st.ui.scroll_top.set(if follow { max_top } else { next });
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_lines(st: &AppState, delta: isize) {
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    let max_top = total - visible;
+    let current = if st.ui.scroll_follow.get() {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let next = (current as isize + delta).clamp(0, max_top as isize) as usize;
+    let follow = delta > 0 && next >= max_top;
+    st.ui.scroll_follow.set(follow);
+    st.ui.scroll_top.set(if follow { max_top } else { next });
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_home(st: &AppState) {
+    let rows = ensure_rows(st, content_width(st));
+    let total = rows.len();
+    let visible = visible_rows(st);
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    st.ui.scroll_follow.set(false);
+    st.ui.scroll_top.set(0);
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_end(st: &AppState) {
+    let rows = ensure_rows(st, content_width(st));
+    let total = rows.len();
+    let visible = visible_rows(st);
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_follow.set(true);
+    st.ui.scroll_top.set(total.saturating_sub(visible));
+    st.ui.request_replay();
+    refresh_detail(st);
 }
 
 fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
@@ -1494,7 +1873,8 @@ fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
 
 fn update_status(st: &AppState, now: Instant, force: bool) {
     let current = st.session.borrow().clone();
-    let running = st.ui.running.get();
+    let waiting = st.ui.approval.borrow().is_some();
+    let running = st.ui.running.get() || waiting;
     // Token counts walk the whole history. Do that only between turns: during
     // a turn the count cannot change until the reply lands anyway.
     if !running {
@@ -1513,7 +1893,11 @@ fn update_status(st: &AppState, now: Instant, force: bool) {
     let model = current.model_id();
     let plan = current.plan().map(|plan| plan.summary_line());
     let usage = current.usage_snapshot();
-    let activity = st.ui.activity.borrow().clone();
+    let activity = if waiting {
+        Some("awaiting approval".to_string())
+    } else {
+        st.ui.activity.borrow().clone()
+    };
     let spinner = SPINNER[st.ui.spinner.get() % SPINNER.len()];
     let line = status_line(&StatusInfo {
         model: &model,
@@ -1541,6 +1925,7 @@ fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
         StyleKey::Success => (theme.success, false, false),
         StyleKey::Error => (theme.error, false, false),
         StyleKey::String => (theme.warning, false, false),
+        StyleKey::SearchMatch => (theme.warning, true, false),
         StyleKey::Code => (theme.focus, false, false),
         StyleKey::CodeBlock => (theme.foreground, false, false),
         StyleKey::Bold => (theme.foreground, true, false),
