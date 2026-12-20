@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, rmSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { cmdTui } from "../src/cli/tui.ts";
 import {
 	discoverPlugins,
 	discoverPluginReport,
@@ -218,5 +219,31 @@ describe("plugin settings and runtime", () => {
 		expect(escaped.error).toBe(true);
 		expect(escaped.output).toContain("escapes the workspace");
 		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("TUI launcher", () => {
+	test("keeps the parent alive until harmus-tui exits", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "harmus-tui-"));
+		const fake = join(dir, "harmus-tui");
+		writeFileSync(fake, "#!/bin/sh\nsleep 0.3\nexit 7\n");
+		chmodSync(fake, 0o755);
+		const oldBin = process.env.HARMUS_BIN_DIR;
+		const oldQuiet = process.env.HARMUS_QUIET;
+		process.env.HARMUS_BIN_DIR = dir;
+		process.env.HARMUS_QUIET = "1";
+		try {
+			const started = Date.now();
+			const code = await cmdTui([]);
+			const elapsed = Date.now() - started;
+			expect(code).toBe(7);
+			expect(elapsed).toBeGreaterThanOrEqual(200);
+		} finally {
+			if (oldBin === undefined) delete process.env.HARMUS_BIN_DIR;
+			else process.env.HARMUS_BIN_DIR = oldBin;
+			if (oldQuiet === undefined) delete process.env.HARMUS_QUIET;
+			else process.env.HARMUS_QUIET = oldQuiet;
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });
