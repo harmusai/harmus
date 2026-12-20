@@ -26,9 +26,6 @@ jobs:
           - os: macos-13
             target: macos-x64
             tui: true
-          - os: macos-14
-            target: macos-arm64
-            tui: true
           - os: windows-latest
             target: windows-x64
             tui: false
