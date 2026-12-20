@@ -373,10 +373,13 @@ fn run_loop(
         }
 
         let system = effective_system(session);
+        // Snapshot the history before the request: holding the messages lock
+        // across the provider call blocks every reader for the whole stream,
+        // which freezes a UI that reports token usage.
+        let history = session.messages();
         let reply: AssistantTurn = {
-            let guard = session.lock_messages();
             let req = ChatRequest {
-                messages: &guard,
+                messages: &history,
                 system: &system,
                 tools: &specs,
                 max_tokens: config.max_output_tokens,
@@ -390,6 +393,9 @@ fn run_loop(
             provider
                 .chat(&req, &mut on_delta, &session.cancel)
                 .map_err(|error| {
+                    if error == "cancelled" || session.cancel.load(Ordering::Relaxed) {
+                        return "cancelled".to_string();
+                    }
                     let failure = failure::provider_failure(&error);
                     format!("{error}\n\nRecovery: {}", failure.hint())
                 })?
@@ -782,14 +788,20 @@ fn summarization_provider(
     Some(provider_for(&resolved))
 }
 
-/// Parse `(exit code Some(1), ...)` from a bash tool result.
+/// Parse `(exit 1, ...)` from a bash tool result. Older transcripts wrote
+/// `(exit code Some(1), ...)`; both are accepted.
 fn parse_exit_code(output: &str) -> Option<i32> {
-    let marker = "(exit code ";
-    let start = output.rfind(marker)? + marker.len();
+    let start = output
+        .rfind("(exit code ")
+        .map(|at| at + "(exit code ".len())
+        .or_else(|| output.rfind("(exit ").map(|at| at + "(exit ".len()))?;
     let rest = &output[start..];
-    let end = rest.find(')')?;
-    let code = rest[..end].trim();
-    if code == "None" {
+    let end = rest.find([',', ')'])?;
+    let code = rest[..end]
+        .trim()
+        .trim_start_matches("Some(")
+        .trim_end_matches(')');
+    if code == "None" || code == "?" {
         return None;
     }
     code.parse().ok()
@@ -1464,5 +1476,13 @@ mod tests {
         assert!(system.contains("Current plan"));
         assert!(system.contains("update_plan"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parses_old_and_new_exit_markers() {
+        assert_eq!(parse_exit_code("out\n(exit 0, 12ms)"), Some(0));
+        assert_eq!(parse_exit_code("out\n(exit code Some(1), 12ms)"), Some(1));
+        assert_eq!(parse_exit_code("out\n(exit ?, 12ms)"), None);
+        assert_eq!(parse_exit_code("out\n(exit code None, 12ms)"), None);
     }
 }

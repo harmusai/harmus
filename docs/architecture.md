@@ -27,12 +27,28 @@ Harmus is deliberately split in three layers with one wire between them.
   model provider live here — small, fast, and testable without any
   network.
 - **The interface is OpenTUI** (`harmus-tui`). It links `harmus-core`
-  directly as a Rust library and runs agent turns on worker threads,
-  streaming events into the OpenTUI Scrollback.
+  directly as a Rust library and runs agent turns on worker threads. The UI
+  thread drains their events without blocking on the session or the provider.
 - **The app layer is TypeScript on Bun** (`packages/harmus`). Everything
   ergonomic — the CLI, config commands, the model catalog, and the plugin
   runtime — is where plugin authors live, so it belongs in the language
   plugins are written in.
+
+## TUI event loop and rendering
+
+`harmus-tui` runs the agent on a worker thread and sends UI messages over an
+`mpsc` channel. The UI thread never blocks on the session lock or on provider
+I/O. A pump drains the channel at about 30 Hz, coalesces text deltas, and
+redraws only when the state is dirty. Agent history is snapshotted before each
+provider request, so UI reads never wait for a stream.
+
+The transcript (`crates/harmus-tui/src/transcript.rs`) owns the conversation
+model. It renders entries into rows and appends only new rows to the OpenTUI
+scrollback. The footer (prompt, status, hints) is laid out separately and its
+height scales with the terminal. Resizes recompute the layout and replay the
+transcript. Cancellation sets an atomic flag that the provider checks between
+stream chunks; the worker returns `cancelled`, the UI shows a neutral notice,
+and the session is ready for the next turn.
 
 ## The JSON-RPC protocol
 

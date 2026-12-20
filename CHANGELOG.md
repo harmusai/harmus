@@ -6,8 +6,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- The TUI stays interactive while the agent streams, runs tools, or waits for
+  approval. The event loop no longer blocks on the session lock, and redraws
+  follow state changes instead of a fixed frame timer
+- Live execution state in the status line: planning, generating, running a
+  tool, waiting for approval, verifying, cancelling, ready, cancelled, failed
+- A transcript model (`crates/harmus-tui/src/transcript.rs`) that emits
+  scrollback incrementally, renders markdown, and replays on resize or Ctrl+L
+- `/resume` keeps the banner and transcript header, and refuses to switch
+  sessions while a turn is running
+- Esc cancels a run, a second Esc quits, and an Esc that lands as the turn
+  finishes no longer exits the application
+
+### Changed
+
+- Status, prompt, and footer heights scale with the terminal height. Narrow
+  terminals truncate the status line and shorten the hint line instead of
+  overflowing
+- Bash tool results report `(exit 0, 30ms)` instead of
+  `(exit code Some(0), ...)`
+- `harmus-core` snapshots the conversation before a provider request instead of
+  holding the message lock across the stream
+
 ### Fixed
 
+- The TUI no longer freezes while a provider streams. The agent held the
+  message lock for the whole request, so the interface could not read the
+  session and the screen went blank
+- Cancelling a run reports a neutral "cancelled" notice, not an error with a
+  recovery hint, and leaves the session ready for the next message
+- Resizing during generation recalculates the layout and re-renders the
+  transcript without overlapping the prompt
+- The banner is not duplicated after replay, and `/resume` no longer drops it
+- Terminal state (raw mode and cursor) is restored after normal exit,
+  cancellation, and errors
 - The release workflow marks the container workspace as a git safe directory,
   so timestamp lookups no longer fail on the ARM64 Linux build, and it reads
   `ldd --version` without `head` to avoid a SIGPIPE failure under `pipefail`.

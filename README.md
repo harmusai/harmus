@@ -49,7 +49,7 @@ ARM64. Windows currently uses the CLI (`harmus ask`, `harmus review`) while
 the TUI is built from source on Unix hosts.
 
 ```sh
-sh install.sh --tag v0.3.0      # explicit release
+sh install.sh --tag v0.4.0      # explicit release
 sh install.sh --source          # force a source build
 sh install.sh --prebuilt        # fail instead of falling back
 ```
@@ -94,6 +94,8 @@ It is built as three layers, each in the language best suited to the job:
 | [`packages/harmus`](packages/harmus) | TypeScript + Bun | The `harmus` CLI: command routing, configuration, plugin runtime, model catalog |
 
 The TypeScript layer talks to the Rust core over a JSON-RPC protocol on stdio, and the core calls back into TypeScript for plugin tools. Plugins run on Bun while the agent loop stays in Rust. See [docs/architecture.md](docs/architecture.md).
+
+The TUI keeps accepting input and redrawing while a turn streams, runs a tool, or waits for approval. Resizing and cancellation are handled without freezing the interface.
 
 ## Models
 

@@ -3,8 +3,16 @@
 //! A split-footer transcript with markdown rendering, syntax highlighting,
 //! collapsible tool output, streaming status, input history, multiline
 //! input, and session management. Harmus is an independent project.
+//!
+//! The event loop never blocks on agent work. Agent turns, verification,
+//! compaction, review, and repository inspection run on worker threads and
+//! report through a channel. A self-rescheduling timer drains that channel,
+//! commits finished transcript rows to the scrollback once, and repaints the
+//! status line. The timer stops when there is nothing to do, so an idle TUI
+//! uses no CPU.
 
 mod render;
+mod transcript;
 
 use harmus_core::agent::{provider_for, run_planning_turn, run_turn, AgentEvent, AgentHooks};
 use harmus_core::config::Config;
@@ -17,81 +25,82 @@ use harmus_core::verify::VerificationReport;
 use opentui::native::MouseTracking;
 use opentui::prelude::*;
 use opentui::split::{Scrollback, SnapshotOptions, SplitFooter};
-use render::{
-    render_markdown, status_line, tool_output_lines, History, StatusInfo, StyleKey, StyledLine,
-};
+use render::{status_line, History, StatusInfo, StyleKey, StyledLine};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use transcript::{Entry, EntryKind, Transcript};
 
 const FOOTER_HEIGHT: u16 = 8;
-const TICK_FPS: f64 = 30.0;
-const REPLAY_MIN_INTERVAL: Duration = Duration::from_millis(60);
-const MAX_ENTRIES: usize = 1000;
-const COLLAPSED_LINES: usize = 3;
-
-#[derive(Clone, PartialEq)]
-enum EntryKind {
-    Info,
-    User,
-    Assistant,
-    Tool {
-        name: String,
-        error: bool,
-        done: bool,
-    },
-    Plan,
-    Diff,
-    Review,
-    Notice,
-    Error,
-    Verification {
-        ok: bool,
-    },
-}
-
-#[derive(Clone)]
-struct Entry {
-    kind: EntryKind,
-    label: String,
-    text: String,
-    expanded: bool,
-}
-
-impl Entry {
-    fn new(kind: EntryKind, label: impl Into<String>, text: impl Into<String>) -> Entry {
-        Entry {
-            kind,
-            label: label.into(),
-            text: text.into(),
-            expanded: false,
-        }
-    }
-}
+/// How often the pump drains worker messages while something is happening.
+const PUMP_INTERVAL: Duration = Duration::from_millis(33);
+/// The spinner changes at this rate; the rest of the status line is cached.
+const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+/// Token counts, the plan summary, and the provider kind refresh this often.
+const STATUS_REFRESH: Duration = Duration::from_millis(500);
+/// A resize waits this long before the transcript is rebuilt, so a drag or an
+/// SSH reconnect does not replay once per resize event.
+const REPLAY_DEBOUNCE: Duration = Duration::from_millis(120);
+/// Rows per scrollback snapshot; the native renderer has a per-frame limit.
+const MAX_BATCH_ROWS: usize = 256;
+/// How long a background command may keep the pump alive without a reply.
+const BACKGROUND_GRACE: Duration = Duration::from_secs(30);
+const CANCEL_REPEAT: Duration = Duration::from_millis(300);
+const CANCEL_GRACE: Duration = Duration::from_millis(800);
+const DEFAULT_DETAIL: &str =
+    " Enter sends · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancels";
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Clone)]
 struct Ui {
-    entries: Rc<RefCell<Vec<Entry>>>,
+    transcript: Rc<RefCell<Transcript>>,
     dirty: Rc<Cell<bool>>,
-    last_replay: Rc<Cell<Instant>>,
     running: Rc<Cell<bool>>,
     spinner: Rc<Cell<usize>>,
-    expand_all: Rc<Cell<bool>>,
     approval: Rc<RefCell<Option<mpsc::Sender<bool>>>>,
+    queued: Rc<RefCell<Option<String>>>,
+    activity: Rc<RefCell<Option<String>>>,
+    last_status: Rc<RefCell<String>>,
+    tokens: Rc<RefCell<(usize, u64)>>,
+    tokens_at: Rc<Cell<Instant>>,
+    kind: Rc<RefCell<(String, String)>>,
+    replay_at: Rc<Cell<Option<Instant>>>,
+    pump_scheduled: Rc<Cell<bool>>,
+    last_spinner: Rc<Cell<Instant>>,
+    pending: Rc<Cell<usize>>,
+    pending_until: Rc<Cell<Option<Instant>>>,
+    cancel_at: Rc<Cell<Option<Instant>>>,
 }
 
 impl Ui {
-    fn push(&self, entry: Entry) {
-        let mut entries = self.entries.borrow_mut();
-        if entries.len() >= MAX_ENTRIES {
-            let excess = entries.len() - MAX_ENTRIES + 1;
-            entries.drain(0..excess);
+    fn new() -> Ui {
+        Ui {
+            transcript: Rc::new(RefCell::new(Transcript::new())),
+            dirty: Rc::new(Cell::new(false)),
+            running: Rc::new(Cell::new(false)),
+            spinner: Rc::new(Cell::new(0)),
+            approval: Rc::new(RefCell::new(None)),
+            queued: Rc::new(RefCell::new(None)),
+            activity: Rc::new(RefCell::new(None)),
+            last_status: Rc::new(RefCell::new(String::new())),
+            tokens: Rc::new(RefCell::new((usize::MAX, 0))),
+            tokens_at: Rc::new(Cell::new(Instant::now() - STATUS_REFRESH * 2)),
+            kind: Rc::new(RefCell::new((String::new(), String::new()))),
+            replay_at: Rc::new(Cell::new(None)),
+            pump_scheduled: Rc::new(Cell::new(false)),
+            last_spinner: Rc::new(Cell::new(Instant::now())),
+            pending: Rc::new(Cell::new(0)),
+            pending_until: Rc::new(Cell::new(None)),
+            cancel_at: Rc::new(Cell::new(None)),
         }
-        entries.push(entry);
-        drop(entries);
+    }
+
+    fn push(&self, entry: Entry) {
+        self.transcript.borrow_mut().push(entry);
         self.dirty.set(true);
     }
 
@@ -101,6 +110,56 @@ impl Ui {
 
     fn error(&self, text: impl Into<String>) {
         self.push(Entry::new(EntryKind::Error, "", text));
+    }
+
+    fn notice(&self, text: impl Into<String>) {
+        self.push(Entry::new(EntryKind::Notice, "", text));
+    }
+
+    fn set_activity(&self, activity: Option<String>) {
+        *self.activity.borrow_mut() = activity;
+        self.dirty.set(true);
+    }
+
+    /// Rebuilds the transcript at the next pump, after clearing the scrollback.
+    fn request_replay(&self) {
+        self.replay_at.set(Some(Instant::now()));
+        self.dirty.set(true);
+    }
+
+    fn defer_replay(&self, at: Instant) {
+        self.replay_at.set(Some(at));
+        self.dirty.set(true);
+    }
+
+    fn begin_background(&self) {
+        self.pending.set(self.pending.get() + 1);
+        self.pending_until
+            .set(Some(Instant::now() + BACKGROUND_GRACE));
+    }
+
+    fn end_background(&self) {
+        let pending = self.pending.get().saturating_sub(1);
+        self.pending.set(pending);
+        if pending == 0 {
+            self.pending_until.set(None);
+        }
+    }
+
+    fn wants_pump(&self) -> bool {
+        if self.running.get()
+            || self.dirty.get()
+            || self.replay_at.get().is_some()
+            || self.approval.borrow().is_some()
+            || self.queued.borrow().is_some()
+        {
+            return true;
+        }
+        match (self.pending.get(), self.pending_until.get()) {
+            (0, _) => false,
+            (_, Some(until)) => Instant::now() < until,
+            (_, None) => false,
+        }
     }
 }
 
@@ -114,6 +173,24 @@ enum UiMsg {
     Compacted(Result<Option<harmus_core::compact::CompactionOutcome>, String>),
     Review(Result<harmus_core::review::ReviewReport, String>),
     Approval(ApprovalRequest, mpsc::Sender<bool>),
+    Entries(Vec<Entry>),
+    Resumed(Box<Result<Arc<Session>, String>>),
+}
+
+#[derive(Clone)]
+struct AppState {
+    ui: Ui,
+    session: SharedSession,
+    config: Config,
+    tx: mpsc::Sender<UiMsg>,
+    rx: Rc<RefCell<mpsc::Receiver<UiMsg>>>,
+    footer: SplitFooter,
+    scrollback: Scrollback,
+    status: Text,
+    detail: Text,
+    prompt: Textarea,
+    history: Rc<RefCell<History>>,
+    theme: Theme,
 }
 
 fn stage<T>(name: &str, result: opentui::Result<T>) -> opentui::Result<T> {
@@ -167,9 +244,9 @@ fn main() -> opentui::Result<()> {
         }
     }
     let cwd = cwd
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
+        .unwrap_or_else(|| PathBuf::from("."));
     let cwd = harmus_core::util::absolute(&cwd);
     let config = Config::load(&cwd);
 
@@ -246,7 +323,7 @@ fn main() -> opentui::Result<()> {
     let status = Text::new(&app, "").fg(theme.muted);
     let detail = Text::new(&app, "").fg(theme.muted);
     let prompt = Textarea::new(&app)
-        .placeholder("Ask Harmus…  Enter sends · Shift+Enter adds a line · /help")
+        .placeholder("Ask Harmus…  Enter sends · Shift+Enter newline · /help")
         .height(3)
         .bind("enter", EditorAction::Submit)
         .bind("linefeed", EditorAction::Submit)
@@ -263,16 +340,22 @@ fn main() -> opentui::Result<()> {
         .child(&status)
         .child(&detail);
 
-    let ui = Ui {
-        entries: Rc::new(RefCell::new(Vec::new())),
-        dirty: Rc::new(Cell::new(false)),
-        last_replay: Rc::new(Cell::new(Instant::now())),
-        running: Rc::new(Cell::new(false)),
-        spinner: Rc::new(Cell::new(0)),
-        expand_all: Rc::new(Cell::new(false)),
-        approval: Rc::new(RefCell::new(None)),
+    let (tx, rx) = mpsc::channel::<UiMsg>();
+    let ui = Ui::new();
+    let state = AppState {
+        ui: ui.clone(),
+        session: session.clone(),
+        config: config.clone(),
+        tx: tx.clone(),
+        rx: Rc::new(RefCell::new(rx)),
+        footer: footer.clone(),
+        scrollback: scrollback.clone(),
+        status: status.clone(),
+        detail: detail.clone(),
+        prompt: prompt.clone(),
+        history: Rc::new(RefCell::new(History::default())),
+        theme,
     };
-    let history = Rc::new(RefCell::new(History::default()));
 
     // Banner and any resumed transcript.
     {
@@ -293,553 +376,416 @@ fn main() -> opentui::Result<()> {
                 session.id,
                 session.message_count()
             ));
-            load_transcript_entries(&ui, &session);
+            ui.transcript
+                .borrow_mut()
+                .load(transcript_entries(&session));
         }
     }
-
-    let (tx, rx) = mpsc::channel::<UiMsg>();
+    apply_layout(&state);
+    update_status(&state, Instant::now(), true);
+    let banner_rows = state
+        .ui
+        .transcript
+        .borrow_mut()
+        .flush(content_width(&state));
+    stage(
+        "cannot write the transcript",
+        write_rows(&state, banner_rows),
+    )?;
+    state.ui.dirty.set(false);
 
     // Submit handler.
     {
-        let tx = tx.clone();
-        let footer = footer.clone();
-        let session = session.clone();
-        let config = config.clone();
-        let ui = ui.clone();
-        let status = status.clone();
-        let detail = detail.clone();
-        let history = history.clone();
-        let prompt_widget = prompt.clone();
+        let st = state.clone();
         prompt.clone().on_submit(move |cx, value| {
             let line = value.trim().to_owned();
-            prompt_widget.set_text("");
             if line.is_empty() {
                 return;
             }
-            if let Some(reply) = ui.approval.borrow_mut().take() {
+            if let Some(reply) = st.ui.approval.borrow_mut().take() {
                 let approved = matches!(line.to_lowercase().as_str(), "y" | "yes");
                 let _ = reply.send(approved);
-                ui.info(if approved { "approved".to_string() } else { "denied".to_string() });
-                detail.set_text(" Enter sends · Shift+Enter adds a line · /help");
+                st.prompt.set_text("");
+                st.ui.notice(if approved { "approved" } else { "denied" });
+                st.ui.set_activity(None);
+                st.detail.set_text(detail_for(st.footer.terminal_size().0));
+                schedule(cx.app(), &st);
                 return;
             }
-            history.borrow_mut().push(&line);
-            history.borrow_mut().reset();
             if line.starts_with('/') {
-                let (cmd, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
-                match cmd {
-                    "/quit" | "/exit" => {
-                        check(cx, footer.leave());
-                        cx.quit();
-                    }
-                    "/help" => {
-                        for text in [
-                            "/model [id] — show or switch the model",
-                            "/plan [goal] — show the plan, or produce one without changing files",
-                            "/verify — run the project's checks",
-                            "/compact — compact the conversation now",
-                            "/context — list loaded markdown context files",
-                            "/status — session, model, context and token usage",
-                            "/sessions — recent sessions · /resume <id> to continue one",
-                            "/summary <text> — set a persistent task summary",
-                            "/git — working-tree summary",
-                            "/diff [path] — view changes made this session",
-                            "/review — review current changes without modifying files",
-                            "/checkpoint [restore] — list or restore agent-generated changes",
-                            "/expand — toggle collapsed tool output (Ctrl+O)",
-                            "/clear — clear the transcript view",
-                            "/quit — leave (Esc also works)",
-                            "keys: Enter send · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancel",
-                        ] {
-                            ui.info(text.to_string());
-                        }
-                    }
-                    "/model" => {
-                        if rest.trim().is_empty() {
-                            ui.info(format!("current model: {}", session.borrow().model_id()));
-                        } else {
-                            let want = rest.trim();
-                            match config.resolve_model(Some(want)) {
-                                Ok(r) => {
-                                    let current = session.borrow().clone();
-                                    current.set_model_id(&r.id());
-                                    current.set_context_window(config.context_window_for(&r));
-                                    ui.info(format!("model switched to {}", r.id()));
-                                    status.set_text(" model switched");
-                                }
-                                Err(e) => ui.error(format!("model switch failed: {e}")),
-                            }
-                        }
-                    }
-                    "/plan" => {
-                        if rest.trim().is_empty() {
-                            match session.borrow().plan() {
-                                Some(plan) => ui.push(Entry::new(EntryKind::Plan, "", plan.render())),
-                                None => ui.info("no plan yet — /plan <goal> to make one"),
-                            }
-                        } else if ui.running.get() {
-                            ui.error("a turn is already running — Esc cancels it");
-                        } else {
-                            let goal = rest.trim().to_string();
-                            ui.info(format!("planning: {goal}"));
-                            ui.running.set(true);
-                            status.set_text(" planning…");
-                            spawn_plan(tx.clone(), session.borrow().clone(), config.clone(), goal);
-                        }
-                    }
-                    "/verify" => {
-                        if ui.running.get() {
-                            ui.error("a turn is already running — Esc cancels it");
-                        } else {
-                            ui.running.set(true);
-                            status.set_text(" verifying…");
-                            spawn_verify(tx.clone(), session.borrow().clone(), config.clone());
-                        }
-                    }
-                    "/compact" => {
-                        if ui.running.get() {
-                            ui.error("a turn is already running — Esc cancels it");
-                        } else {
-                            ui.running.set(true);
-                            status.set_text(" compacting…");
-                            spawn_compact(tx.clone(), session.borrow().clone(), config.clone());
-                        }
-                    }
-                    "/context" => {
-                        for f in session.borrow().context_files.iter() {
-                            ui.info(format!("{} [{}]", f.path.display(), f.role));
-                        }
-                    }
-                    "/status" => {
-                        let current = session.borrow().clone();
-                        let usage = current.usage_snapshot();
-                        let tokens = harmus_core::compact::history_tokens(&current.messages(), &current.system_prompt);
-                        ui.info(format!(
-                            "session {} · model {} · {} message(s) · {} / {} tokens ({:.0}%) · {} in / {} out",
-                            current.id,
-                            current.model_id(),
-                            current.message_count(),
-                            tokens,
-                            current.context_window(),
-                            tokens as f64 / current.context_window().max(1) as f64 * 100.0,
-                            usage.input_tokens,
-                            usage.output_tokens
-                        ));
-                        ui.info(format!("transcript: {}", current.path.display()));
-                        if let Some(plan) = current.plan() {
-                            ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
-                        }
-                    }
-                    "/sessions" => {
-                        let root = config.project_root.clone();
-                        for summary in session::list_sessions(&root).iter().take(12) {
-                            ui.info(format!(
-                                "{} · {} · {} msgs · {}",
-                                summary.id,
-                                summary.name.clone().unwrap_or_else(|| summary.model.clone()),
-                                summary.message_count,
-                                summary.preview
-                            ));
-                        }
-                    }
-                    "/resume" => {
-                        if rest.trim().is_empty() {
-                            ui.error("usage: /resume <id>");
-                        } else {
-                            let root = config.project_root.clone();
-                            match session::find_session(&root, rest.trim()) {
-                                Some(summary) => {
-                                    let context_files = load_context_files(&cwd);
-                                    let ignore_patterns = harmus_core::ignore::harmusignore_patterns(&root);
-                                    let system_prompt = build_system_prompt(&cwd, &context_files, &[], &ignore_patterns);
-                                    match Session::resume(
-                                        &summary.path,
-                                        cwd.clone(),
-                                        root.clone(),
-                                        context_files,
-                                        system_prompt,
-                                        None,
-                                    ) {
-                                        Ok(resumed) => {
-                                            if let Ok(resolved) = config.resolve_model(Some(&resumed.model_id())) {
-                                                resumed.set_context_window(config.context_window_for(&resolved));
-                                            }
-                                            let resumed = Arc::new(resumed);
-                                            *session.borrow_mut() = resumed.clone();
-                                            ui.entries.borrow_mut().clear();
-                                            ui.info(format!("resumed session {} — {}", resumed.id, resumed.model_id()));
-                                            load_transcript_entries(&ui, &resumed);
-                                            ui.dirty.set(true);
-                                        }
-                                        Err(e) => ui.error(format!("resume failed: {e}")),
-                                    }
-                                }
-                                None => ui.error(format!("no session matching `{}`", rest.trim())),
-                            }
-                        }
-                    }
-                    "/summary" => {
-                        if rest.trim().is_empty() {
-                            match session.borrow().task_summary() {
-                                Some(text) => ui.info(text),
-                                None => ui.info("no task summary set"),
-                            }
-                        } else {
-                            session.borrow().set_task_summary(rest.trim());
-                            ui.info("task summary saved");
-                        }
-                    }
-                    "/git" => match harmus_core::git::summary(&cwd) {
-                        Some(summary) => ui.push(Entry::new(EntryKind::Info, "", summary)),
-                        None => ui.info("not a git repository"),
-                    },
-                    "/diff" => {
-                        let current = session.borrow().clone();
-                        let only = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
-                        let diff = collect_diff(&current, only.as_deref());
-                        if diff.trim().is_empty() {
-                            ui.info("no changes to show");
-                        } else {
-                            ui.push(Entry::new(EntryKind::Diff, "", diff));
-                        }
-                    }
-                    "/review" => {
-                        if ui.running.get() {
-                            ui.error("a turn is already running — Esc cancels it");
-                        } else {
-                            ui.running.set(true);
-                            status.set_text(" reviewing… (Esc cancels)");
-                            spawn_review(tx.clone(), config.clone(), session.borrow().clone());
-                        }
-                    }
-                    "/checkpoint" => {
-                        let current = session.borrow().clone();
-                        if rest.trim() == "restore" {
-                            match harmus_core::checkpoint::restore(&current.root, &current.id, false) {
-                                Ok(report) => {
-                                    if report.conflicts.is_empty() {
-                                        ui.push(Entry::new(
-                                            EntryKind::Info,
-                                            "",
-                                            report.render(),
-                                        ));
-                                    } else {
-                                        ui.push(Entry::new(
-                                            EntryKind::Error,
-                                            "",
-                                            report.render(),
-                                        ));
-                                    }
-                                }
-                                Err(e) => ui.error(format!("restore failed: {e}")),
-                            }
-                        } else {
-                            let entries =
-                                harmus_core::checkpoint::list(&current.root, &current.id);
-                            if entries.is_empty() {
-                                ui.info("no checkpoints for this session");
-                            }
-                            for entry in entries {
-                                ui.info(format!(
-                                    "[{}] {} ({}, {})",
-                                    entry.action, entry.relative, entry.tool, entry.at
-                                ));
-                            }
-                        }
-                    },
-                    "/expand" => {
-                        let next = !ui.expand_all.get();
-                        ui.expand_all.set(next);
-                        ui.dirty.set(true);
-                        ui.info(if next { "tool output expanded" } else { "tool output collapsed" });
-                    }
-                    "/clear" => {
-                        ui.entries.borrow_mut().clear();
-                        ui.dirty.set(true);
-                    }
-                    other => ui.error(format!("unknown command {other}")),
-                }
+                st.prompt.set_text("");
+                st.history.borrow_mut().push(&line);
+                st.history.borrow_mut().reset();
+                handle_command(cx, &st, line);
                 return;
             }
-
-            if ui.running.get() {
-                ui.error("a turn is already running — Esc cancels it");
+            if st.ui.running.get() {
+                // Keep the text instead of discarding it: it runs when the
+                // current turn finishes.
+                *st.ui.queued.borrow_mut() = Some(line);
+                st.prompt.set_text("");
+                st.detail.set_text("queued · Esc cancels the current turn");
+                schedule(cx.app(), &st);
                 return;
             }
-            ui.push(Entry::new(EntryKind::User, "", line.clone()));
-            ui.running.set(true);
-            status.set_text(" working… (Esc cancels)");
-            spawn_turn(tx.clone(), session.borrow().clone(), config.clone(), line);
-        });
-    }
-
-    // Streaming: drain worker messages and repaint.
-    {
-        let ui = ui.clone();
-        let footer = footer.clone();
-        let scrollback = scrollback.clone();
-        let status = status.clone();
-        let detail = detail.clone();
-        let theme = app.theme();
-        let session = session.clone();
-        let config = config.clone();
-        let _tick = app.on_animation_tick(TICK_FPS, move |_cx, _tick| {
-            let mut changed = false;
-            while let Ok(msg) = rx.try_recv() {
-                changed = true;
-                match msg {
-                    UiMsg::Event(event) => apply_event(&ui, event),
-                    UiMsg::Done(result) => {
-                        ui.running.set(false);
-                        match *result {
-                            Ok(outcome) => {
-                                let usage = outcome.usage;
-                                ui.info(format!(
-                                    "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
-                                    outcome.turns,
-                                    outcome.tool_calls,
-                                    usage.input_tokens,
-                                    usage.output_tokens
-                                ));
-                                match outcome.verified {
-                                    Some(false) => ui
-                                        .error("verification failed — the changes are not verified"),
-                                    Some(true) => ui.info("verified"),
-                                    None => {
-                                        if !outcome.changes.is_empty() {
-                                            ui.push(Entry::new(
-                                                EntryKind::Notice,
-                                                "",
-                                                format!(
-                                                    "{} file(s) changed; these changes are unverified",
-                                                    outcome.changes.len()
-                                                ),
-                                            ));
-                                        }
-                                    }
-                                }
-                                if let Some(report) = &outcome.report {
-                                    for issue in &report.remaining {
-                                        ui.push(Entry::new(
-                                            EntryKind::Notice,
-                                            "",
-                                            format!("remaining: {issue}"),
-                                        ));
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if e == "cancelled" {
-                                    ui.push(Entry::new(EntryKind::Notice, "", "cancelled"));
-                                } else {
-                                    ui.error(e);
-                                }
-                            }
-                        }
-                    }
-                    UiMsg::PlanDone(Ok(plan)) => {
-                        ui.running.set(false);
-                        ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
-                    }
-                    UiMsg::PlanDone(Err(e)) => {
-                        ui.running.set(false);
-                        ui.error(format!("planning failed: {e}"));
-                    }
-                    UiMsg::Verification(report) => {
-                        ui.running.set(false);
-                        ui.push(Entry::new(
-                            EntryKind::Verification { ok: report.ok },
-                            "",
-                            report.render(),
-                        ));
-                    }
-                    UiMsg::Review(Ok(report)) => {
-                        ui.running.set(false);
-                        ui.push(Entry::new(EntryKind::Review, "", report.render()));
-                    }
-                    UiMsg::Review(Err(e)) => {
-                        ui.running.set(false);
-                        ui.error(format!("review failed: {e}"));
-                    }
-                    UiMsg::Compacted(Ok(Some(outcome))) => {
-                        ui.running.set(false);
-                        ui.push(Entry::new(
-                            EntryKind::Notice,
-                            "",
-                            format!(
-                                "compacted {} message(s), kept {} ({} → {} tokens)",
-                                outcome.removed,
-                                outcome.kept,
-                                outcome.before_tokens,
-                                outcome.after_tokens
-                            ),
-                        ));
-                    }
-                    UiMsg::Compacted(Ok(None)) => {
-                        ui.running.set(false);
-                        ui.info("nothing to compact");
-                    }
-                    UiMsg::Compacted(Err(e)) => {
-                        ui.running.set(false);
-                        ui.error(format!("compaction failed: {e}"));
-                    }
-                    UiMsg::Approval(request, reply) => {
-                        ui.push(Entry::new(
-                            EntryKind::Notice,
-                            "",
-                            format!(
-                                "approval needed ({}): {}\n  type y or n and press Enter",
-                                request.detail, request.command
-                            ),
-                        ));
-                        *ui.approval.borrow_mut() = Some(reply);
-                        detail.set_text(" approval needed — type y or n and press Enter");
-                    }
-                }
-            }
-
-            let running = ui.running.get();
-            if running {
-                ui.spinner.set(ui.spinner.get().wrapping_add(1));
-            }
-            if changed || running {
-                let current = session.borrow().clone();
-                let usage = current.usage_snapshot();
-                let tokens = harmus_core::compact::history_tokens(
-                    &current.messages(),
-                    &current.system_prompt,
-                );
-                let plan = current.plan().map(|p| p.summary_line());
-                let kind = config
-                    .resolve_model(Some(&current.model_id()))
-                    .map(|r| format!("{:?}", r.kind()).to_lowercase())
-                    .unwrap_or_else(|_| "api".into());
-                let spinner =
-                    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][ui.spinner.get() % 10];
-                status.set_text(status_line(&StatusInfo {
-                    model: &current.model_id(),
-                    provider_kind: &kind,
-                    context_percent: tokens as f64 / current.context_window().max(1) as f64 * 100.0,
-                    input_tokens: usage.input_tokens,
-                    output_tokens: usage.output_tokens,
-                    running,
-                    spinner,
-                    plan: plan.as_deref(),
-                    session: Some(&current.id),
-                }));
-            }
-
-            if (changed || ui.dirty.get()) && ui.last_replay.get().elapsed() >= REPLAY_MIN_INTERVAL
-            {
-                ui.dirty.set(false);
-                ui.last_replay.set(Instant::now());
-                replay(&footer, &scrollback, &ui, &theme);
-            }
+            st.prompt.set_text("");
+            st.history.borrow_mut().push(&line);
+            st.history.borrow_mut().reset();
+            start_turn(cx.app(), &st, line);
         });
     }
 
     // Keys.
     {
-        let footer = footer.clone();
-        let ui = ui.clone();
-        let session = session.clone();
-        let status = status.clone();
-        let detail = detail.clone();
-        let history = history.clone();
-        let prompt_widget = prompt.clone();
+        let st = state.clone();
         app.on_key_capture(move |cx, key| {
             if key.matches("escape") || key.matches("ctrl+c") {
-                if ui.running.get() {
-                    session.borrow().cancel.store(true, Ordering::Relaxed);
-                    status.set_text(" cancelling…");
+                let now = Instant::now();
+                if st.ui.running.get() {
+                    if let Some(reply) = st.ui.approval.borrow_mut().take() {
+                        let _ = reply.send(false);
+                    }
+                    let already = st.session.borrow().cancel.swap(true, Ordering::Relaxed);
+                    let recent = st
+                        .ui
+                        .cancel_at
+                        .get()
+                        .map(|at| now.duration_since(at) < CANCEL_REPEAT)
+                        .unwrap_or(false);
+                    st.ui.cancel_at.set(Some(now));
+                    if already && !recent {
+                        check(cx, st.footer.leave());
+                        cx.quit();
+                    } else {
+                        st.ui.set_activity(Some("cancelling".into()));
+                        st.detail.set_text(" cancelling — Esc again quits");
+                        update_status(&st, now, true);
+                        schedule(cx.app(), &st);
+                    }
+                } else if st
+                    .ui
+                    .cancel_at
+                    .get()
+                    .map(|at| now.duration_since(at) < CANCEL_GRACE)
+                    .unwrap_or(false)
+                {
+                    // The turn ended while Esc was in flight; do not quit on it.
+                    st.ui.cancel_at.set(None);
                 } else {
-                    check(cx, footer.leave());
+                    check(cx, st.footer.leave());
                     cx.quit();
                 }
                 cx.stop_propagation();
             } else if key.matches("ctrl+l") {
-                ui.dirty.set(true);
+                st.ui.request_replay();
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+o") {
-                let next = !ui.expand_all.get();
-                ui.expand_all.set(next);
-                ui.dirty.set(true);
-                detail.set_text(if next {
+                let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+                st.ui.request_replay();
+                st.detail.set_text(if expanded {
                     " tool output expanded"
                 } else {
                     " tool output collapsed"
                 });
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+p") {
-                if let Some(text) = history.borrow_mut().previous(&prompt_widget.text()) {
-                    prompt_widget.set_text(&text);
+                if let Some(text) = st.history.borrow_mut().previous(&st.prompt.text()) {
+                    st.prompt.set_text(&text);
                 }
                 cx.stop_propagation();
             } else if key.matches("ctrl+n") {
-                if let Some(text) = history.borrow_mut().next() {
-                    prompt_widget.set_text(&text);
+                if let Some(text) = st.history.borrow_mut().next() {
+                    st.prompt.set_text(&text);
                 }
                 cx.stop_propagation();
             } else if key.matches("ctrl+g") {
-                match harmus_core::git::summary(&session.borrow().cwd) {
-                    Some(summary) => ui.push(Entry::new(EntryKind::Info, "", summary)),
-                    None => ui.info("not a git repository"),
-                }
+                st.ui.begin_background();
+                spawn_git(st.tx.clone(), st.session.borrow().cwd.clone());
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             }
         });
     }
 
-    // Resizing repaints the full transcript.
+    // Resizing rebuilds the transcript once the user stops dragging.
     {
-        let ui = ui.clone();
-        app.on_resize(move |_cx, _w, _h| {
-            ui.dirty.set(true);
+        let st = state.clone();
+        app.on_resize(move |cx, _width, _height| {
+            apply_layout(&st);
+            st.ui.defer_replay(Instant::now() + REPLAY_DEBOUNCE);
+            schedule(cx.app(), &st);
         });
     }
 
     prompt.focus();
 
     if let Some(text) = initial {
-        ui.push(Entry::new(EntryKind::User, "", text.clone()));
-        ui.running.set(true);
-        status.set_text(" working… (Esc cancels)");
-        spawn_turn(tx.clone(), session.borrow().clone(), config.clone(), text);
+        start_turn(&app, &state, text);
     }
 
-    stage("terminal session failed", app.run())
+    let result = stage("terminal session failed", app.run());
+    if result.is_ok() {
+        // Leave the shell prompt below the transcript, as OpenTUI's split mode expects.
+        println!();
+    }
+    result
 }
 
-fn apply_event(ui: &Ui, event: AgentEvent) {
+fn start_turn(app: &App, st: &AppState, text: String) {
+    st.session.borrow().cancel.store(false, Ordering::Relaxed);
+    st.ui.push(Entry::new(EntryKind::User, "", text.clone()));
+    st.ui.running.set(true);
+    st.ui.set_activity(None);
+    st.ui.cancel_at.set(None);
+    st.ui.last_spinner.set(Instant::now());
+    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    spawn_turn(
+        st.tx.clone(),
+        st.session.borrow().clone(),
+        st.config.clone(),
+        text,
+    );
+    schedule(app, st);
+}
+
+fn schedule(app: &App, st: &AppState) {
+    if st.ui.pump_scheduled.replace(true) {
+        return;
+    }
+    let st = st.clone();
+    app.set_timeout(PUMP_INTERVAL, move |cx| {
+        st.ui.pump_scheduled.set(false);
+        pump(cx, &st);
+        if st.ui.wants_pump() {
+            schedule(cx.app(), &st);
+        }
+    });
+}
+
+fn pump(cx: &mut Cx<'_>, st: &AppState) {
+    let mut changed = false;
+    let mut completed = false;
+    while let Ok(message) = st.rx.borrow().try_recv() {
+        changed = true;
+        match message {
+            UiMsg::Event(event) => apply_event(st, event),
+            UiMsg::Done(result) => completed = handle_done(st, *result),
+            UiMsg::PlanDone(result) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                match result {
+                    Ok(plan) => st.ui.push(Entry::new(EntryKind::Plan, "", plan.render())),
+                    Err(e) => st.ui.error(format!("planning failed: {e}")),
+                }
+            }
+            UiMsg::Verification(report) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui.push(Entry::new(
+                    EntryKind::Verification { ok: report.ok },
+                    "",
+                    report.render(),
+                ));
+            }
+            UiMsg::Review(Ok(report)) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui
+                    .push(Entry::new(EntryKind::Review, "", report.render()));
+            }
+            UiMsg::Review(Err(e)) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui.error(format!("review failed: {e}"));
+            }
+            UiMsg::Compacted(Ok(Some(outcome))) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui.notice(format!(
+                    "compacted {} message(s), kept {} ({} → {} tokens)",
+                    outcome.removed, outcome.kept, outcome.before_tokens, outcome.after_tokens
+                ));
+            }
+            UiMsg::Compacted(Ok(None)) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui.info("nothing to compact");
+            }
+            UiMsg::Compacted(Err(e)) => {
+                st.ui.running.set(false);
+                st.ui.set_activity(None);
+                st.ui.error(format!("compaction failed: {e}"));
+            }
+            UiMsg::Approval(request, reply) => {
+                st.ui.push(Entry::new(
+                    EntryKind::Notice,
+                    "",
+                    format!(
+                        "approval needed ({}): {}\n  type y or n and press Enter",
+                        request.detail, request.command
+                    ),
+                ));
+                *st.ui.approval.borrow_mut() = Some(reply);
+                st.ui.set_activity(Some("awaiting approval".into()));
+                st.detail
+                    .set_text(" approval needed — type y or n and press Enter");
+            }
+            UiMsg::Entries(entries) => {
+                st.ui.end_background();
+                for entry in entries {
+                    st.ui.push(entry);
+                }
+            }
+            UiMsg::Resumed(result) => {
+                st.ui.end_background();
+                handle_resumed(cx.app(), st, *result);
+            }
+        }
+    }
+
+    if completed {
+        if let Some(text) = st.ui.queued.borrow_mut().take() {
+            start_turn(cx.app(), st, text);
+            changed = true;
+        }
+    }
+
+    let now = Instant::now();
+    if let Some(at) = st.ui.replay_at.get() {
+        if now >= at {
+            st.ui.replay_at.set(None);
+            if let Err(error) = replay(st) {
+                cx.fail(error);
+                return;
+            }
+            changed = true;
+        }
+    }
+
+    let width = content_width(st);
+    let rows = st.ui.transcript.borrow_mut().flush(width);
+    if !rows.is_empty() {
+        if let Err(error) = write_rows(st, rows) {
+            cx.fail(error);
+            return;
+        }
+        changed = true;
+    }
+    st.ui.dirty.set(false);
+
+    if st.ui.pending.get() > 0 && st.ui.pending_until.get().is_some_and(|until| now >= until) {
+        // A worker never reported back; stop waiting for it.
+        st.ui.pending.set(0);
+        st.ui.pending_until.set(None);
+    }
+
+    let running = st.ui.running.get();
+    let spinner_due = running && now.duration_since(st.ui.last_spinner.get()) >= SPINNER_INTERVAL;
+    if spinner_due {
+        st.ui.spinner.set(st.ui.spinner.get().wrapping_add(1));
+        st.ui.last_spinner.set(now);
+    }
+    if changed || spinner_due || now.duration_since(st.ui.tokens_at.get()) >= STATUS_REFRESH {
+        update_status(st, now, changed);
+    }
+}
+
+fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, String>) -> bool {
+    st.ui.running.set(false);
+    st.ui.set_activity(None);
+    st.ui.transcript.borrow_mut().finalize_stream();
+    let completed = match result {
+        Ok(outcome) => {
+            let usage = outcome.usage;
+            st.ui.info(format!(
+                "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
+                outcome.turns, outcome.tool_calls, usage.input_tokens, usage.output_tokens
+            ));
+            match outcome.verified {
+                Some(false) => st
+                    .ui
+                    .error("verification failed — the changes are not verified"),
+                Some(true) => st.ui.info("verified"),
+                None => {
+                    if !outcome.changes.is_empty() {
+                        st.ui.notice(format!(
+                            "{} file(s) changed; these changes are unverified",
+                            outcome.changes.len()
+                        ));
+                    }
+                }
+            }
+            if let Some(report) = &outcome.report {
+                for issue in &report.remaining {
+                    st.ui.notice(format!("remaining: {issue}"));
+                }
+            }
+            true
+        }
+        Err(error) => {
+            if error == "cancelled" {
+                st.ui.cancel_at.set(Some(Instant::now()));
+                st.ui.notice("cancelled");
+            } else {
+                st.ui.error(error);
+            }
+            false
+        }
+    };
+    if !completed {
+        // A queued prompt was not run; put it back so it is not lost.
+        if let Some(text) = st.ui.queued.borrow_mut().take() {
+            if st.prompt.text().trim().is_empty() {
+                st.prompt.set_text(&text);
+            }
+            st.ui.notice("the queued message is back in the input box");
+        }
+    }
+    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    st.ui.dirty.set(true);
+    completed
+}
+
+fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>) {
+    match result {
+        Ok(resumed) => {
+            *st.session.borrow_mut() = resumed.clone();
+            let entries = transcript_entries(&resumed);
+            st.ui.transcript.borrow_mut().load(entries);
+            st.ui.info(format!(
+                "resumed session {} — {}",
+                resumed.id,
+                resumed.model_id()
+            ));
+            st.ui.request_replay();
+            st.ui.tokens.borrow_mut().0 = usize::MAX;
+            st.ui.kind.borrow_mut().0.clear();
+            st.detail.set_text(detail_for(st.footer.terminal_size().0));
+            app.focus(&st.prompt);
+        }
+        Err(error) => st.ui.error(format!("resume failed: {error}")),
+    }
+}
+
+fn apply_event(st: &AppState, event: AgentEvent) {
     match event {
         AgentEvent::TurnStart { .. } => {
-            ui.push(Entry::new(EntryKind::Assistant, "", ""));
+            st.ui.transcript.borrow_mut().begin_assistant();
+            st.ui.set_activity(None);
         }
         AgentEvent::TextDelta { text } => {
-            let mut entries = ui.entries.borrow_mut();
-            if let Some(last) = entries
-                .iter_mut()
-                .rev()
-                .find(|e| matches!(e.kind, EntryKind::Assistant))
-            {
-                last.text.push_str(&text);
-            } else {
-                entries.push(Entry::new(EntryKind::Assistant, "", text));
-            }
-            drop(entries);
-            ui.dirty.set(true);
+            st.ui.transcript.borrow_mut().append_text(&text);
         }
         AgentEvent::ToolStart { name, input } => {
             let preview = harmus_core::tools::input_preview(&name, &input);
-            ui.push(Entry::new(
-                EntryKind::Tool {
-                    name: name.clone(),
-                    error: false,
-                    done: false,
-                },
-                format!("{name} — {}", truncate_chars(&preview, 100)),
-                "",
-            ));
+            st.ui
+                .transcript
+                .borrow_mut()
+                .push_tool_start(&name, format!("{name} — {}", truncate_chars(&preview, 100)));
+            st.ui
+                .set_activity(Some(format!("{name} · {}", truncate_chars(&preview, 48))));
         }
         AgentEvent::ToolEnd {
             name,
@@ -847,24 +793,16 @@ fn apply_event(ui: &Ui, event: AgentEvent) {
             error,
             duration_ms,
         } => {
-            let mut entries = ui.entries.borrow_mut();
-            if let Some(entry) = entries.iter_mut().rev().find(
-                |e| matches!(&e.kind, EntryKind::Tool { name: n, done: false, .. } if *n == name),
-            ) {
-                entry.text = output;
-                entry.kind = EntryKind::Tool {
-                    name,
-                    error,
-                    done: true,
-                };
-                let _ = duration_ms;
-            }
-            drop(entries);
-            ui.dirty.set(true);
+            let _ = duration_ms;
+            st.ui
+                .transcript
+                .borrow_mut()
+                .finish_tool(&name, output, error);
+            st.ui.set_activity(None);
         }
         AgentEvent::Plan { plan } => {
             if let Some(plan) = Plan::from_json(&plan) {
-                ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
+                st.ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
             }
         }
         AgentEvent::Compaction {
@@ -873,10 +811,8 @@ fn apply_event(ui: &Ui, event: AgentEvent) {
             before_tokens,
             after_tokens,
         } => {
-            ui.push(Entry::new(
-                EntryKind::Notice,
-                "",
-                format!("compacted {removed} message(s), kept {kept} ({before_tokens} → {after_tokens} tokens)"),
+            st.ui.notice(format!(
+                "compacted {removed} message(s), kept {kept} ({before_tokens} → {after_tokens} tokens)"
             ));
         }
         AgentEvent::Verification {
@@ -885,21 +821,441 @@ fn apply_event(ui: &Ui, event: AgentEvent) {
             summary,
         } => {
             if !skipped {
-                ui.push(Entry::new(EntryKind::Verification { ok }, "", summary));
+                st.ui
+                    .push(Entry::new(EntryKind::Verification { ok }, "", summary));
             }
         }
-        AgentEvent::Notice { text } => ui.push(Entry::new(EntryKind::Notice, "", text)),
+        AgentEvent::Notice { text } => st.ui.notice(text),
         AgentEvent::Subagent {
             role,
             status,
             summary,
-        } => ui.push(Entry::new(
-            EntryKind::Notice,
-            "",
-            format!("subagent {role} {status}: {summary}"),
-        )),
+        } => st.ui.notice(format!("subagent {role} {status}: {summary}")),
         AgentEvent::Usage { .. } | AgentEvent::TurnEnd { .. } => {}
     }
+    st.ui.dirty.set(true);
+}
+
+fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
+    let (cmd, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+    match cmd {
+        "/quit" | "/exit" => {
+            check(cx, st.footer.leave());
+            cx.quit();
+        }
+        "/help" => {
+            for text in [
+                "/model [id] — show or switch the model",
+                "/plan [goal] — show the plan, or produce one without changing files",
+                "/verify — run the project's checks",
+                "/compact — compact the conversation now",
+                "/context — list loaded markdown context files",
+                "/status — session, model, context and token usage",
+                "/sessions — recent sessions · /resume <id> to continue one",
+                "/summary <text> — set a persistent task summary",
+                "/git — working-tree summary",
+                "/diff [path] — view changes made this session",
+                "/review — review current changes without modifying files",
+                "/checkpoint [restore] — list or restore agent-generated changes",
+                "/expand — toggle collapsed tool output (Ctrl+O)",
+                "/clear — clear the transcript view",
+                "/quit — leave (Esc also works)",
+                "keys: Enter send · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancel",
+                "typing keeps working during a turn; Enter queues one follow-up",
+            ] {
+                st.ui.info(text.to_string());
+            }
+        }
+        "/model" => {
+            if rest.trim().is_empty() {
+                st.ui
+                    .info(format!("current model: {}", st.session.borrow().model_id()));
+            } else if st.ui.running.get() {
+                st.ui.error("a turn is running — Esc cancels it before switching models");
+            } else {
+                let want = rest.trim();
+                match st.config.resolve_model(Some(want)) {
+                    Ok(resolved) => {
+                        let current = st.session.borrow().clone();
+                        current.set_model_id(&resolved.id());
+                        current.set_context_window(st.config.context_window_for(&resolved));
+                        st.ui.kind.borrow_mut().0.clear();
+                        st.ui.tokens.borrow_mut().0 = usize::MAX;
+                        st.ui
+                            .info(format!("model switched to {}", resolved.id()));
+                        update_status(st, Instant::now(), true);
+                    }
+                    Err(error) => st.ui.error(format!("model switch failed: {error}")),
+                }
+            }
+        }
+        "/plan" => {
+            if rest.trim().is_empty() {
+                match st.session.borrow().plan() {
+                    Some(plan) => st.ui.push(Entry::new(EntryKind::Plan, "", plan.render())),
+                    None => st.ui.info("no plan yet — /plan <goal> to make one"),
+                }
+            } else if st.ui.running.get() {
+                st.ui.error("a turn is already running — Esc cancels it");
+            } else {
+                let goal = rest.trim().to_string();
+                st.ui.info(format!("planning: {goal}"));
+                st.ui.running.set(true);
+                st.ui.set_activity(Some("planning".into()));
+                spawn_plan(
+                    st.tx.clone(),
+                    st.session.borrow().clone(),
+                    st.config.clone(),
+                    goal,
+                );
+                schedule(cx.app(), st);
+            }
+        }
+        "/verify" => {
+            if st.ui.running.get() {
+                st.ui.error("a turn is already running — Esc cancels it");
+            } else {
+                st.ui.running.set(true);
+                st.ui.set_activity(Some("verifying".into()));
+                spawn_verify(
+                    st.tx.clone(),
+                    st.session.borrow().clone(),
+                    st.config.clone(),
+                );
+                schedule(cx.app(), st);
+            }
+        }
+        "/compact" => {
+            if st.ui.running.get() {
+                st.ui.error("a turn is already running — Esc cancels it");
+            } else {
+                st.ui.running.set(true);
+                st.ui.set_activity(Some("compacting".into()));
+                spawn_compact(
+                    st.tx.clone(),
+                    st.session.borrow().clone(),
+                    st.config.clone(),
+                );
+                schedule(cx.app(), st);
+            }
+        }
+        "/context" => {
+            for file in st.session.borrow().context_files.iter() {
+                st.ui.info(format!("{} [{}]", file.path.display(), file.role));
+            }
+        }
+        "/status" => {
+            let current = st.session.borrow().clone();
+            let usage = current.usage_snapshot();
+            let tokens =
+                harmus_core::compact::history_tokens(&current.messages(), &current.system_prompt);
+            st.ui.info(format!(
+                "session {} · model {} · {} message(s) · {} / {} tokens ({:.0}%) · {} in / {} out",
+                current.id,
+                current.model_id(),
+                current.message_count(),
+                tokens,
+                current.context_window(),
+                tokens as f64 / current.context_window().max(1) as f64 * 100.0,
+                usage.input_tokens,
+                usage.output_tokens
+            ));
+            st.ui.info(format!("transcript: {}", current.path.display()));
+            if let Some(plan) = current.plan() {
+                st.ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
+            }
+        }
+        "/sessions" => {
+            st.ui.begin_background();
+            spawn_sessions(st.tx.clone(), st.config.project_root.clone());
+            schedule(cx.app(), st);
+        }
+        "/resume" => {
+            if st.ui.running.get() || st.ui.pending.get() > 0 {
+                st.ui
+                    .error("a turn or background command is running — wait or press Esc");
+            } else if rest.trim().is_empty() {
+                st.ui.error("usage: /resume <id>");
+            } else {
+                st.ui.begin_background();
+                spawn_resume(
+                    st.tx.clone(),
+                    st.config.clone(),
+                    st.session.borrow().cwd.clone(),
+                    rest.trim().to_string(),
+                );
+                schedule(cx.app(), st);
+            }
+        }
+        "/summary" => {
+            if rest.trim().is_empty() {
+                match st.session.borrow().task_summary() {
+                    Some(text) => st.ui.info(text),
+                    None => st.ui.info("no task summary set"),
+                }
+            } else {
+                st.session.borrow().set_task_summary(rest.trim());
+                st.ui.info("task summary saved");
+            }
+        }
+        "/git" => {
+            st.ui.begin_background();
+            spawn_git(st.tx.clone(), st.session.borrow().cwd.clone());
+            schedule(cx.app(), st);
+        }
+        "/diff" => {
+            let only = (!rest.trim().is_empty()).then(|| rest.trim().to_string());
+            st.ui.begin_background();
+            spawn_diff(st.tx.clone(), st.session.borrow().clone(), only);
+            schedule(cx.app(), st);
+        }
+        "/review" => {
+            if st.ui.running.get() {
+                st.ui.error("a turn is already running — Esc cancels it");
+            } else {
+                st.ui.running.set(true);
+                st.ui.set_activity(Some("reviewing".into()));
+                spawn_review(
+                    st.tx.clone(),
+                    st.config.clone(),
+                    st.session.borrow().clone(),
+                );
+                schedule(cx.app(), st);
+            }
+        }
+        "/checkpoint" => {
+            st.ui.begin_background();
+            spawn_checkpoint(
+                st.tx.clone(),
+                st.session.borrow().clone(),
+                rest.trim() == "restore",
+            );
+            schedule(cx.app(), st);
+        }
+        "/expand" => {
+            let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+            st.ui.request_replay();
+            st.ui.notice(if expanded {
+                "tool output expanded"
+            } else {
+                "tool output collapsed"
+            });
+            schedule(cx.app(), st);
+        }
+        "/clear" => {
+            st.ui.transcript.borrow_mut().clear();
+            st.ui.request_replay();
+            cx.app().focus(&st.prompt);
+            schedule(cx.app(), st);
+        }
+        other => st.ui.error(format!("unknown command {other}")),
+    }
+}
+
+fn apply_layout(st: &AppState) {
+    let (width, height) = st.footer.terminal_size();
+    let (prompt_height, footer_height) = if height >= 12 {
+        (3, FOOTER_HEIGHT)
+    } else if height >= 6 {
+        (2, 6)
+    } else {
+        (1, height.max(3))
+    };
+    let _ = st.prompt.height(prompt_height);
+    if st.footer.footer_height() != footer_height {
+        let _ = st.footer.set_footer_height(footer_height);
+    }
+    let idle = !st.ui.running.get()
+        && st.ui.approval.borrow().is_none()
+        && st.ui.queued.borrow().is_none();
+    if idle {
+        st.detail.set_text(detail_for(width));
+    }
+}
+
+fn detail_for(width: u16) -> &'static str {
+    if width < 30 {
+        " Esc · Ctrl+O"
+    } else if width < 88 {
+        " Esc cancels · Ctrl+O expand"
+    } else {
+        DEFAULT_DETAIL
+    }
+}
+
+fn content_width(st: &AppState) -> usize {
+    st.footer.terminal_size().0.saturating_sub(2).max(16) as usize
+}
+
+fn replay(st: &AppState) -> opentui::Result<()> {
+    // Best effort: before the terminal is writable there is nothing to clear.
+    let _ = st.footer.reset_for_replay(true);
+    let rows = st.ui.transcript.borrow_mut().replay(content_width(st));
+    if rows.is_empty() {
+        // The reset cleared the screen. A zero-row snapshot asks the footer to
+        // paint again; without it an empty transcript would stay blank.
+        let view = View::new(st.scrollback.app());
+        let options = SnapshotOptions {
+            height: Some(0),
+            ..SnapshotOptions::default()
+        };
+        let snapshot = st.scrollback.snapshot(&view, options)?;
+        st.footer.write(snapshot)
+    } else {
+        write_rows(st, rows)
+    }
+}
+
+fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    for batch in rows.chunks(MAX_BATCH_ROWS) {
+        let view = View::new(st.scrollback.app()).direction(FlexDirection::Column);
+        for line in batch {
+            let row = styled_row(st.scrollback.app(), line, &st.theme);
+            view.child(&row);
+        }
+        let snapshot = st.scrollback.snapshot(&view, SnapshotOptions::default())?;
+        st.footer.write(snapshot)?;
+    }
+    Ok(())
+}
+
+fn update_status(st: &AppState, now: Instant, force: bool) {
+    let current = st.session.borrow().clone();
+    let running = st.ui.running.get();
+    // Token counts walk the whole history. Do that only between turns: during
+    // a turn the count cannot change until the reply lands anyway.
+    if !running {
+        let count = current.message_count();
+        let mut cache = st.ui.tokens.borrow_mut();
+        let refresh = force || now.duration_since(st.ui.tokens_at.get()) >= STATUS_REFRESH;
+        if refresh || cache.0 != count {
+            let tokens =
+                harmus_core::compact::history_tokens(&current.messages(), &current.system_prompt);
+            *cache = (count, tokens);
+            st.ui.tokens_at.set(now);
+        }
+    }
+    let tokens = st.ui.tokens.borrow().1;
+
+    let model = current.model_id();
+    let kind = {
+        let mut cache = st.ui.kind.borrow_mut();
+        if cache.0 != model {
+            let kind = st
+                .config
+                .resolve_model(Some(&model))
+                .map(|resolved| format!("{:?}", resolved.kind()).to_lowercase())
+                .unwrap_or_else(|_| "api".to_string());
+            *cache = (model.clone(), kind);
+        }
+        cache.1.clone()
+    };
+    let plan = current.plan().map(|plan| plan.summary_line());
+    let usage = current.usage_snapshot();
+    let activity = st.ui.activity.borrow().clone();
+    let spinner = SPINNER[st.ui.spinner.get() % SPINNER.len()];
+    let line = status_line(&StatusInfo {
+        model: &model,
+        provider_kind: &kind,
+        context_percent: tokens as f64 / current.context_window().max(1) as f64 * 100.0,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        running,
+        spinner,
+        activity: activity.as_deref(),
+        plan: plan.as_deref(),
+        session: Some(&current.id),
+    });
+    let line = truncate_chars(&line, content_width(st));
+    if st.ui.last_status.borrow().as_str() != line {
+        st.status.set_text(line.clone());
+        *st.ui.last_status.borrow_mut() = line;
+    }
+}
+
+fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
+    match key {
+        StyleKey::Text => (theme.foreground, false, false),
+        StyleKey::Muted => (theme.muted, false, false),
+        StyleKey::Accent => (theme.accent, false, false),
+        StyleKey::Success => (theme.success, false, false),
+        StyleKey::Error => (theme.error, false, false),
+        StyleKey::Code => (theme.warning, false, false),
+        StyleKey::CodeBlock => (theme.foreground, false, false),
+        StyleKey::Bold => (theme.foreground, true, false),
+        StyleKey::Italic => (theme.foreground, false, true),
+    }
+}
+
+fn styled_row<'a>(app: &App, line: &'a StyledLine, theme: &Theme) -> Text {
+    let mut spans: Vec<Span<'a>> = Vec::new();
+    for span in &line.spans {
+        let (color, bold, italic) = style_color(theme, span.style);
+        let mut styled = span.text.as_str().fg(color);
+        if bold {
+            styled = styled.bold();
+        }
+        if italic {
+            styled = styled.italic();
+        }
+        spans.push(styled);
+    }
+    if spans.is_empty() {
+        spans.push(" ".fg(theme.foreground));
+    }
+    Text::new(app, spans)
+}
+
+fn transcript_entries(session: &Session) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    for message in session.messages() {
+        for block in message.content {
+            match block {
+                harmus_core::types::ContentBlock::Text { text } => {
+                    if text.trim().is_empty() {
+                        continue;
+                    }
+                    let kind = if message.role == harmus_core::types::Role::User {
+                        EntryKind::User
+                    } else {
+                        EntryKind::Assistant
+                    };
+                    entries.push(Entry::new(kind, "", text));
+                }
+                harmus_core::types::ContentBlock::ToolUse { name, input, .. } => {
+                    let preview = harmus_core::tools::input_preview(&name, &input);
+                    entries.push(Entry::tool(
+                        name.clone(),
+                        format!("{name} — {}", truncate_chars(&preview, 100)),
+                        "",
+                        false,
+                        false,
+                    ));
+                }
+                harmus_core::types::ContentBlock::ToolResult {
+                    name,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    if let Some(entry) = entries.iter_mut().rev().find(|entry| {
+                        matches!(&entry.kind, EntryKind::Tool { name: open, done: false, .. } if *open == name)
+                    }) {
+                        entry.text = content;
+                        entry.kind = EntryKind::Tool {
+                            name,
+                            error: is_error.unwrap_or(false),
+                            done: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    entries
 }
 
 fn collect_diff(session: &Session, only: Option<&str>) -> String {
@@ -944,30 +1300,51 @@ fn collect_diff(session: &Session, only: Option<&str>) -> String {
     harmus_core::util::truncate_str(&out, 200 * 1024).to_string()
 }
 
-fn spawn_review(tx: mpsc::Sender<UiMsg>, config: Config, session: Arc<Session>) {
-    std::thread::spawn(move || {
-        session.cancel.store(false, Ordering::Relaxed);
-        let result = (|| -> Result<harmus_core::review::ReviewReport, String> {
-            let resolved =
-                config.resolve_task_model(harmus_core::config::TaskKind::Review, None)?;
-            let provider = provider_for(&resolved);
-            harmus_core::review::review(
-                &config.project_root,
-                &config,
-                provider.as_ref(),
-                false,
-                &[],
-                "",
-                &session.cancel,
-            )
-        })();
-        let _ = tx.send(UiMsg::Review(result));
-    });
+/// Coalesces token deltas so a fast provider cannot flood the UI channel.
+struct Emitter {
+    tx: mpsc::Sender<UiMsg>,
+    buffer: String,
+    last: Instant,
+}
+
+impl Emitter {
+    fn new(tx: mpsc::Sender<UiMsg>) -> Emitter {
+        Emitter {
+            tx,
+            buffer: String::new(),
+            last: Instant::now(),
+        }
+    }
+
+    fn emit(&mut self, event: AgentEvent) {
+        match event {
+            AgentEvent::TextDelta { text } => {
+                self.buffer.push_str(&text);
+                if self.buffer.len() >= 8192 || self.last.elapsed() >= Duration::from_millis(16) {
+                    self.flush();
+                }
+            }
+            other => {
+                self.flush();
+                let _ = self.tx.send(UiMsg::Event(other));
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.buffer.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.buffer);
+        self.last = Instant::now();
+        let _ = self.tx.send(UiMsg::Event(AgentEvent::TextDelta { text }));
+    }
 }
 
 fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, prompt: String) {
     std::thread::spawn(move || {
-        let event_tx = tx.clone();
+        let emitter = Arc::new(Mutex::new(Emitter::new(tx.clone())));
+        let event_emitter = emitter.clone();
         let approval_tx = tx.clone();
         let result = (|| -> Result<harmus_core::agent::TurnOutcome, String> {
             let resolved = config.resolve_task_model(
@@ -978,7 +1355,7 @@ fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, pr
             let provider = provider_for(&resolved);
             let mut hooks = AgentHooks {
                 emit: Box::new(move |event: AgentEvent| {
-                    let _ = event_tx.send(UiMsg::Event(event));
+                    event_emitter.lock().unwrap().emit(event);
                 }),
                 external: None,
                 approve: Some(Box::new(move |request: &ApprovalRequest| {
@@ -1003,13 +1380,15 @@ fn spawn_turn(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, pr
                 &mut hooks,
             )
         })();
+        emitter.lock().unwrap().flush();
         let _ = tx.send(UiMsg::Done(Box::new(result)));
     });
 }
 
 fn spawn_plan(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, goal: String) {
     std::thread::spawn(move || {
-        let event_tx = tx.clone();
+        let emitter = Arc::new(Mutex::new(Emitter::new(tx.clone())));
+        let event_emitter = emitter.clone();
         let result = (|| -> Result<Plan, String> {
             let resolved = config.resolve_task_model(
                 harmus_core::config::TaskKind::Planning,
@@ -1019,13 +1398,14 @@ fn spawn_plan(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config, go
             let provider = provider_for(&resolved);
             let mut hooks = AgentHooks {
                 emit: Box::new(move |event: AgentEvent| {
-                    let _ = event_tx.send(UiMsg::Event(event));
+                    event_emitter.lock().unwrap().emit(event);
                 }),
                 external: None,
                 approve: None,
             };
             run_planning_turn(&session, provider.as_ref(), &config, &goal, &mut hooks)
         })();
+        emitter.lock().unwrap().flush();
         let _ = tx.send(UiMsg::PlanDone(result));
     });
 }
@@ -1056,275 +1436,152 @@ fn spawn_compact(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, config: Config)
     });
 }
 
-fn load_transcript_entries(ui: &Ui, session: &Session) {
-    for message in session.messages() {
-        for block in message.content {
-            match block {
-                harmus_core::types::ContentBlock::Text { text } => {
-                    if text.trim().is_empty() {
-                        continue;
-                    }
-                    let kind = if message.role == harmus_core::types::Role::User {
-                        EntryKind::User
+fn spawn_review(tx: mpsc::Sender<UiMsg>, config: Config, session: Arc<Session>) {
+    std::thread::spawn(move || {
+        session.cancel.store(false, Ordering::Relaxed);
+        let result = (|| -> Result<harmus_core::review::ReviewReport, String> {
+            let resolved =
+                config.resolve_task_model(harmus_core::config::TaskKind::Review, None)?;
+            let provider = provider_for(&resolved);
+            harmus_core::review::review(
+                &config.project_root,
+                &config,
+                provider.as_ref(),
+                false,
+                &[],
+                "",
+                &session.cancel,
+            )
+        })();
+        let _ = tx.send(UiMsg::Review(result));
+    });
+}
+
+fn spawn_git(tx: mpsc::Sender<UiMsg>, cwd: PathBuf) {
+    std::thread::spawn(move || {
+        let entries = match harmus_core::git::summary(&cwd) {
+            Some(summary) => vec![Entry::new(EntryKind::Info, "", summary)],
+            None => vec![Entry::new(EntryKind::Info, "", "not a git repository")],
+        };
+        let _ = tx.send(UiMsg::Entries(entries));
+    });
+}
+
+fn spawn_diff(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, only: Option<String>) {
+    std::thread::spawn(move || {
+        let diff = collect_diff(&session, only.as_deref());
+        let entries = if diff.trim().is_empty() {
+            vec![Entry::new(EntryKind::Info, "", "no changes to show")]
+        } else {
+            vec![Entry::new(EntryKind::Diff, "", diff)]
+        };
+        let _ = tx.send(UiMsg::Entries(entries));
+    });
+}
+
+fn spawn_sessions(tx: mpsc::Sender<UiMsg>, root: PathBuf) {
+    std::thread::spawn(move || {
+        let mut entries = Vec::new();
+        let sessions = session::list_sessions(&root);
+        if sessions.is_empty() {
+            entries.push(Entry::new(EntryKind::Info, "", "no saved sessions"));
+        }
+        for summary in sessions.iter().take(12) {
+            entries.push(Entry::new(
+                EntryKind::Info,
+                "",
+                format!(
+                    "{} · {} · {} msgs · {}",
+                    summary.id,
+                    summary
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| summary.model.clone()),
+                    summary.message_count,
+                    summary.preview
+                ),
+            ));
+        }
+        let _ = tx.send(UiMsg::Entries(entries));
+    });
+}
+
+fn spawn_checkpoint(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, restore: bool) {
+    std::thread::spawn(move || {
+        let entries = if restore {
+            match harmus_core::checkpoint::restore(&session.root, &session.id, false) {
+                Ok(report) => {
+                    let kind = if report.conflicts.is_empty() {
+                        EntryKind::Info
                     } else {
-                        EntryKind::Assistant
+                        EntryKind::Error
                     };
-                    ui.push(Entry::new(kind, "", text));
+                    vec![Entry::new(kind, "", report.render())]
                 }
-                harmus_core::types::ContentBlock::ToolUse { name, input, .. } => {
-                    let preview = harmus_core::tools::input_preview(&name, &input);
-                    ui.push(Entry::new(
-                        EntryKind::Tool {
-                            name: name.clone(),
-                            error: false,
-                            done: false,
-                        },
-                        format!("{name} — {}", truncate_chars(&preview, 100)),
-                        "",
-                    ));
-                }
-                harmus_core::types::ContentBlock::ToolResult {
-                    name,
-                    content,
-                    is_error,
-                    ..
-                } => {
-                    let mut entries = ui.entries.borrow_mut();
-                    if let Some(entry) = entries.iter_mut().rev().find(|e| {
-                        matches!(&e.kind, EntryKind::Tool { name: n, done: false, .. } if *n == name)
-                    }) {
-                        entry.text = content;
-                        entry.kind = EntryKind::Tool {
-                            name,
-                            error: is_error.unwrap_or(false),
-                            done: true,
-                        };
-                    }
-                    drop(entries);
-                }
+                Err(error) => vec![Entry::new(
+                    EntryKind::Error,
+                    "",
+                    format!("restore failed: {error}"),
+                )],
             }
-        }
-    }
-    ui.dirty.set(true);
+        } else {
+            let entries = harmus_core::checkpoint::list(&session.root, &session.id);
+            if entries.is_empty() {
+                vec![Entry::new(
+                    EntryKind::Info,
+                    "",
+                    "no checkpoints for this session",
+                )]
+            } else {
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        Entry::new(
+                            EntryKind::Info,
+                            "",
+                            format!(
+                                "[{}] {} ({}, {})",
+                                entry.action, entry.relative, entry.tool, entry.at
+                            ),
+                        )
+                    })
+                    .collect()
+            }
+        };
+        let _ = tx.send(UiMsg::Entries(entries));
+    });
 }
 
-fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
-    match key {
-        StyleKey::Text => (theme.foreground, false, false),
-        StyleKey::Muted => (theme.muted, false, false),
-        StyleKey::Accent => (theme.accent, false, false),
-        StyleKey::Success => (theme.success, false, false),
-        StyleKey::Code => (theme.warning, false, false),
-        StyleKey::CodeBlock => (theme.foreground, false, false),
-        StyleKey::Bold => (theme.foreground, true, false),
-        StyleKey::Italic => (theme.foreground, false, true),
-    }
-}
-
-fn styled_row<'a>(
-    app: &App,
-    line: &'a StyledLine,
-    theme: &Theme,
-    prefix: &'static str,
-    prefix_color: Color,
-) -> Text {
-    let mut spans: Vec<Span<'a>> = Vec::new();
-    if !prefix.is_empty() {
-        spans.push(prefix.fg(prefix_color));
-    }
-    for span in &line.spans {
-        let (color, bold, italic) = style_color(theme, span.style);
-        let mut styled = span.text.as_str().fg(color);
-        if bold {
-            styled = styled.bold();
-        }
-        if italic {
-            styled = styled.italic();
-        }
-        spans.push(styled);
-    }
-    if spans.is_empty() {
-        spans.push(" ".fg(theme.foreground));
-    }
-    Text::new(app, spans)
-}
-
-fn replay(footer: &SplitFooter, scrollback: &Scrollback, ui: &Ui, theme: &Theme) {
-    let _ = footer.reset_for_replay(true);
-    let entries = ui.entries.borrow();
-    let expand_all = ui.expand_all.get();
-    for entry in entries.iter() {
-        match &entry.kind {
-            EntryKind::Assistant => {
-                if entry.text.trim().is_empty() {
-                    continue;
-                }
-                let lines = render_markdown(&entry.text);
-                for (i, line) in lines.iter().enumerate() {
-                    let prefix = if i == 0 { "‹ " } else { "  " };
-                    let row = styled_row(scrollback.app(), line, theme, prefix, theme.foreground);
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
+fn spawn_resume(tx: mpsc::Sender<UiMsg>, config: Config, cwd: PathBuf, id: String) {
+    std::thread::spawn(move || {
+        let result = (|| -> Result<Arc<Session>, String> {
+            let summary = session::find_session(&config.project_root, &id)
+                .ok_or_else(|| format!("no session matching `{id}`"))?;
+            let context_files = load_context_files(&cwd);
+            let ignore_patterns = harmus_core::ignore::harmusignore_patterns(&config.project_root);
+            let system_prompt = build_system_prompt(&cwd, &context_files, &[], &ignore_patterns);
+            let resumed = Session::resume(
+                &summary.path,
+                cwd.clone(),
+                config.project_root.clone(),
+                context_files,
+                system_prompt,
+                None,
+            )?;
+            if let Ok(resolved) = config.resolve_model(Some(&resumed.model_id())) {
+                resumed.set_context_window(config.context_window_for(&resolved));
             }
-            EntryKind::User => {
-                for (i, line) in entry.text.split('\n').enumerate() {
-                    let prefix = if i == 0 { "› " } else { "  " };
-                    let row = Text::new(
-                        scrollback.app(),
-                        vec![prefix.fg(theme.accent), line.fg(theme.foreground)],
-                    );
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Tool { name, error, done } => {
-                let mark = if *error {
-                    "✗ "
-                } else if *done {
-                    "● "
-                } else {
-                    "◌ "
-                };
-                let color = if *error { theme.error } else { theme.accent };
-                let header = Text::new(
-                    scrollback.app(),
-                    vec![
-                        mark.fg(color),
-                        name.as_str().fg(color),
-                        format!("  {}", entry.label).fg(theme.muted),
-                    ],
-                );
-                if write_row(footer, scrollback, &header).is_err() {
-                    return;
-                }
-                if !entry.text.trim().is_empty() {
-                    let expanded = entry.expanded || expand_all;
-                    for line in tool_output_lines(&entry.text, expanded, COLLAPSED_LINES) {
-                        let color = if *error { theme.error } else { theme.muted };
-                        let row =
-                            Text::new(scrollback.app(), vec!["  ".fg(theme.muted), line.fg(color)]);
-                        if write_row(footer, scrollback, &row).is_err() {
-                            return;
-                        }
-                    }
-                } else if !done {
-                    let row = Text::new(scrollback.app(), vec!["  running…".fg(theme.muted)]);
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Plan => {
-                for line in entry.text.lines() {
-                    let row = Text::new(
-                        scrollback.app(),
-                        vec!["  ".fg(theme.accent), line.fg(theme.foreground)],
-                    );
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Diff => {
-                for line in entry.text.lines() {
-                    let color = if line.starts_with("+++") || line.starts_with("---") {
-                        theme.accent
-                    } else if line.starts_with('+') {
-                        theme.success
-                    } else if line.starts_with('-') {
-                        theme.error
-                    } else if line.starts_with("@@") {
-                        theme.accent
-                    } else {
-                        theme.foreground
-                    };
-                    let row = Text::new(scrollback.app(), vec![line.fg(color)]);
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Review => {
-                for line in entry.text.lines() {
-                    let color = if line.contains("[high]") {
-                        theme.error
-                    } else if line.contains("[medium]") {
-                        theme.accent
-                    } else if line.contains("[low]") {
-                        theme.muted
-                    } else {
-                        theme.foreground
-                    };
-                    let row =
-                        Text::new(scrollback.app(), vec!["  ".fg(theme.muted), line.fg(color)]);
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Info => {
-                for line in entry.text.lines() {
-                    let row = Text::new(
-                        scrollback.app(),
-                        vec!["  ".fg(theme.muted), line.fg(theme.muted)],
-                    );
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Notice => {
-                for line in entry.text.lines() {
-                    let row = Text::new(
-                        scrollback.app(),
-                        vec!["· ".fg(theme.accent), line.fg(theme.muted)],
-                    );
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Error => {
-                for line in entry.text.lines() {
-                    let row = Text::new(
-                        scrollback.app(),
-                        vec!["✗ ".fg(theme.error), line.fg(theme.error)],
-                    );
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-            EntryKind::Verification { ok } => {
-                let (mark, color) = if *ok {
-                    ("✓ ", theme.success)
-                } else {
-                    ("✗ ", theme.error)
-                };
-                for line in entry.text.lines() {
-                    let row = Text::new(scrollback.app(), vec![mark.fg(color), line.fg(color)]);
-                    if write_row(footer, scrollback, &row).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn write_row(footer: &SplitFooter, scrollback: &Scrollback, row: &Text) -> opentui::Result<()> {
-    let snap = scrollback.snapshot(row, SnapshotOptions::default())?;
-    footer.write(snap)
+            Ok(Arc::new(resumed))
+        })();
+        let _ = tx.send(UiMsg::Resumed(Box::new(result)));
+    });
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
-    let cut: String = s.chars().take(max).collect();
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
     format!("{cut}…")
 }
 
