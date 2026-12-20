@@ -116,6 +116,34 @@ enum UiMsg {
     Approval(ApprovalRequest, mpsc::Sender<bool>),
 }
 
+fn stage<T>(name: &str, result: opentui::Result<T>) -> opentui::Result<T> {
+    result.map_err(|error| {
+        use std::io::Write;
+        // stderr may be the hung-up terminal, so report without eprintln!'s panic.
+        let _ = writeln!(std::io::stderr(), "harmus-tui: {name}: {error}");
+        if let opentui::Error::Io(io) = &error {
+            if cfg!(unix) {
+                match io.raw_os_error() {
+                    Some(5) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "harmus-tui: the terminal reported EIO. It was probably closed, or its parent process exited while the TUI was starting."
+                        );
+                    }
+                    Some(25) => {
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "harmus-tui: stdin and stdout must both be a terminal. Run harmus-tui from an interactive terminal."
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        error
+    })
+}
+
 fn main() -> opentui::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut model: Option<String> = None;
@@ -210,10 +238,10 @@ fn main() -> opentui::Result<()> {
     };
     options.host.split_footer = Some(FOOTER_HEIGHT);
     options.host.terminal.mouse = MouseTracking::Off;
-    let app = App::new(options)?;
+    let app = stage("cannot initialize the terminal", App::new(options))?;
     let theme = app.theme();
     let footer = SplitFooter::of(app.session()).expect("the app runs in a split footer");
-    let scrollback = Scrollback::new(&app)?;
+    let scrollback = stage("cannot initialize the scrollback", Scrollback::new(&app))?;
 
     let status = Text::new(&app, "").fg(theme.muted);
     let detail = Text::new(&app, "").fg(theme.muted);
@@ -779,7 +807,7 @@ fn main() -> opentui::Result<()> {
         spawn_turn(tx.clone(), session.borrow().clone(), config.clone(), text);
     }
 
-    app.run()
+    stage("terminal session failed", app.run())
 }
 
 fn apply_event(ui: &Ui, event: AgentEvent) {

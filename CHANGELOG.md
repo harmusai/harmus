@@ -4,6 +4,21 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Release builds fetch the correct OpenTUI native library on macOS
+  (`darwin-arm64`/`darwin-x64`) and Windows (`windows-x64`/`windows-arm64`),
+  and the Windows build extracts the archive and hands cargo a native
+  `OPENTUI_LIB_DIR` path
+- The TUI launcher now waits for `harmus-tui` to exit instead of ending the
+  Bun parent immediately. The early exit closed the inherited terminal, so the
+  TUI failed with `Input/output error` (EIO) in GitHub Codespaces, Google Cloud
+  Shell, and other terminals where the launcher owns the PTY
+- TUI startup errors now name the failing stage and explain EIO and non-terminal
+  stdin/stdout instead of reporting only the raw OS error
+
 ## [0.3.0]
 
 ### Added
