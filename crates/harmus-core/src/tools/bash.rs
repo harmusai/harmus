@@ -60,9 +60,12 @@ impl Tool for BashTool {
                         crate::util::format_size(OUTPUT_LIMIT as u64)
                     ));
                 }
+                let code = outcome
+                    .exit
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "?".to_string());
                 out.push_str(&format!(
-                    "\n(exit code {:?}, {})",
-                    outcome.exit,
+                    "\n(exit {code}, {})",
                     crate::util::format_duration_ms(outcome.duration_ms)
                 ));
                 ToolResult::ok(out)
@@ -83,7 +86,7 @@ mod tests {
         let r = BashTool.execute(&json!({ "command": "echo hello" }), &ctx);
         assert!(!r.error, "{}", r.output);
         assert!(r.output.contains("hello"));
-        assert!(r.output.contains("exit code Some(0)"));
+        assert!(r.output.contains("(exit 0,"));
     }
 
     #[test]

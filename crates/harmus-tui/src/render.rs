@@ -9,6 +9,7 @@ pub enum StyleKey {
     Muted,
     Accent,
     Success,
+    Error,
     Code,
     CodeBlock,
     Bold,
@@ -43,6 +44,28 @@ impl StyledLine {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
+    /// A line holding one run.
+    pub fn plain(text: impl Into<String>, style: StyleKey) -> StyledLine {
+        let mut line = StyledLine::default();
+        line.push(text, style);
+        line
+    }
+
+    /// Adds a run to the end of the line.
+    pub fn push_span(&mut self, text: impl Into<String>, style: StyleKey) {
+        self.push(text, style);
+    }
+
+    /// Returns the line with a run inserted before its first span.
+    pub fn with_prefix(mut self, text: impl Into<String>, style: StyleKey) -> StyledLine {
+        let mut line = StyledLine::default();
+        line.push(text, style);
+        for span in self.spans.drain(..) {
+            line.push(span.text, span.style);
+        }
+        line
+    }
+
     fn push(&mut self, text: impl Into<String>, style: StyleKey) {
         let text = text.into();
         if text.is_empty() {
@@ -58,55 +81,55 @@ impl StyledLine {
     }
 }
 
-/// Render assistant markdown into styled lines.
-pub fn render_markdown(text: &str) -> Vec<StyledLine> {
-    let mut out = Vec::new();
-    let mut in_code = false;
-    let mut lang = String::new();
-    for raw in text.split('\n') {
+/// Renders markdown one line at a time, carrying fenced-code state across
+/// calls so a stream can be rendered in chunks without losing the fence.
+#[derive(Debug, Clone, Default)]
+pub struct MarkdownRenderer {
+    in_code: bool,
+    lang: String,
+}
+
+impl MarkdownRenderer {
+    /// Renders the next line. A fence line renders as the fence marker itself.
+    pub fn push_line(&mut self, raw: &str) -> StyledLine {
         let line = raw.trim_end();
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
-            if in_code {
-                in_code = false;
+            if self.in_code {
+                self.in_code = false;
                 let mut closing = StyledLine::default();
                 closing.push("└", StyleKey::Muted);
-                out.push(closing);
-            } else {
-                in_code = true;
-                lang = trimmed.trim_start_matches("```").trim().to_lowercase();
-                let mut opening = StyledLine::default();
-                opening.push("┌ ", StyleKey::Muted);
-                opening.push(
-                    if lang.is_empty() {
-                        "code".to_string()
-                    } else {
-                        lang.clone()
-                    },
-                    StyleKey::Muted,
-                );
-                out.push(opening);
+                return closing;
             }
-            continue;
+            self.in_code = true;
+            self.lang = trimmed.trim_start_matches("```").trim().to_lowercase();
+            let mut opening = StyledLine::default();
+            opening.push("┌ ", StyleKey::Muted);
+            opening.push(
+                if self.lang.is_empty() {
+                    "code".to_string()
+                } else {
+                    self.lang.clone()
+                },
+                StyleKey::Muted,
+            );
+            return opening;
         }
-        if in_code {
+        if self.in_code {
             let mut styled = StyledLine::default();
             styled.push("│ ", StyleKey::Muted);
-            for span in highlight_code(line, &lang) {
+            for span in highlight_code(line, &self.lang) {
                 styled.push(span.text, span.style);
             }
-            out.push(styled);
-            continue;
+            return styled;
         }
         if trimmed.is_empty() {
-            out.push(StyledLine::default());
-            continue;
+            return StyledLine::default();
         }
         if trimmed == "---" || trimmed == "***" || trimmed == "___" {
             let mut styled = StyledLine::default();
             styled.push("─".repeat(40), StyleKey::Muted);
-            out.push(styled);
-            continue;
+            return styled;
         }
         if let Some(rest) = trimmed
             .strip_prefix("### ")
@@ -115,15 +138,13 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
             let mut styled = StyledLine::default();
             styled.push("▸ ", StyleKey::Accent);
             styled.push(rest, StyleKey::Bold);
-            out.push(styled);
-            continue;
+            return styled;
         }
         if let Some(rest) = trimmed.strip_prefix("# ") {
             let mut styled = StyledLine::default();
             styled.push("■ ", StyleKey::Accent);
             styled.push(rest, StyleKey::Bold);
-            out.push(styled);
-            continue;
+            return styled;
         }
         if let Some(rest) = trimmed.strip_prefix("> ") {
             let mut styled = StyledLine::default();
@@ -131,8 +152,7 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
             for span in inline(rest, StyleKey::Muted) {
                 styled.push(span.text, span.style);
             }
-            out.push(styled);
-            continue;
+            return styled;
         }
         if let Some(rest) = bullet_content(trimmed) {
             let mut styled = StyledLine::default();
@@ -140,8 +160,7 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
             for span in inline(rest, StyleKey::Text) {
                 styled.push(span.text, span.style);
             }
-            out.push(styled);
-            continue;
+            return styled;
         }
         if let Some((marker, rest)) = numbered_item(trimmed) {
             let mut styled = StyledLine::default();
@@ -149,19 +168,78 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
             for span in inline(rest, StyleKey::Text) {
                 styled.push(span.text, span.style);
             }
-            out.push(styled);
-            continue;
+            return styled;
         }
         let mut styled = StyledLine::default();
         for span in inline(trimmed, StyleKey::Text) {
             styled.push(span.text, span.style);
         }
-        out.push(styled);
+        styled
     }
-    if out.is_empty() {
-        out.push(StyledLine::default());
+}
+
+/// Render assistant markdown into styled lines.
+pub fn render_markdown(text: &str) -> Vec<StyledLine> {
+    let mut renderer = MarkdownRenderer::default();
+    let lines: Vec<StyledLine> = text
+        .split('\n')
+        .map(|line| renderer.push_line(line))
+        .collect();
+    if lines.is_empty() {
+        vec![StyledLine::default()]
+    } else {
+        lines
     }
-    out
+}
+
+/// The end of the longest prefix of `text[written..]` that is safe to commit
+/// to the scrollback. Complete lines are always safe. A long line without a
+/// newline is split at a word boundary so streaming stays visible, but only
+/// when the split leaves inline markup balanced.
+pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
+    let written = written.min(text.len());
+    if written >= text.len() {
+        return text.len();
+    }
+    if let Some(newline) = text[written..].find('\n') {
+        return written + newline + 1;
+    }
+    let width = width.max(16);
+    let pending = &text[written..];
+    let chars: Vec<(usize, char)> = pending.char_indices().collect();
+    if chars.len() < width {
+        return written;
+    }
+    let limit = width.min(chars.len());
+    let cut = (0..limit)
+        .rev()
+        .find(|&i| chars[i].1.is_whitespace())
+        .map(|i| i + 1)
+        .unwrap_or(limit);
+    if cut == 0 {
+        return written;
+    }
+    let cut_byte = chars.get(cut).map_or(pending.len(), |(byte, _)| *byte);
+    if !inline_balanced(&pending[..cut_byte]) {
+        return written;
+    }
+    written + cut_byte
+}
+
+fn inline_balanced(text: &str) -> bool {
+    let (mut ticks, mut stars, mut underscores) = (0u32, 0u32, 0u32);
+    let mut brackets = 0i32;
+    for c in text.chars() {
+        match c {
+            '`' => ticks += 1,
+            '*' => stars += 1,
+            '_' => underscores += 1,
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            _ => {}
+        }
+    }
+    ticks % 2 == 0 && stars % 2 == 0 && underscores % 2 == 0 && brackets == 0
 }
 
 fn bullet_content(line: &str) -> Option<&str> {
@@ -526,16 +604,19 @@ pub struct StatusInfo<'a> {
     pub output_tokens: u64,
     pub running: bool,
     pub spinner: &'a str,
+    /// What the agent is doing right now, such as a running tool. Takes the
+    /// place of the generic `working` state.
+    pub activity: Option<&'a str>,
     pub plan: Option<&'a str>,
     pub session: Option<&'a str>,
 }
 
 /// Compose the status line.
 pub fn status_line(info: &StatusInfo<'_>) -> String {
-    let state = if info.running {
-        format!("{} working", info.spinner)
-    } else {
-        "ready".to_string()
+    let state = match (info.running, info.activity) {
+        (true, Some(activity)) => format!("{} {activity}", info.spinner),
+        (true, None) => format!("{} working", info.spinner),
+        (false, _) => "ready".to_string(),
     };
     let mut line = format!(
         "{} · {} · ctx {:.0}% · {} in / {} out",
@@ -636,6 +717,7 @@ mod tests {
             output_tokens: 340,
             running: true,
             spinner: "⠋",
+            activity: None,
             plan: Some("1/3 done"),
             session: Some("abc123"),
         });
@@ -645,6 +727,69 @@ mod tests {
         assert!(line.contains("working"));
         assert!(line.contains("1/3 done"));
         assert!(line.contains("abc123"));
+    }
+
+    #[test]
+    fn status_line_shows_the_active_tool() {
+        let line = status_line(&StatusInfo {
+            model: "mock/echo",
+            provider_kind: "local",
+            context_percent: 1.0,
+            input_tokens: 0,
+            output_tokens: 0,
+            running: true,
+            spinner: "⠙",
+            activity: Some("bash · cargo test"),
+            plan: None,
+            session: None,
+        });
+        assert!(line.contains("⠙ bash · cargo test"));
+        assert!(!line.contains("working"));
+    }
+
+    #[test]
+    fn markdown_state_survives_streamed_chunks() {
+        let mut renderer = MarkdownRenderer::default();
+        let first = renderer.push_line("before");
+        assert_eq!(first.text(), "before");
+        let open = renderer.push_line("```rust");
+        assert_eq!(open.text(), "┌ rust");
+        let code = renderer.push_line("fn main() {}");
+        assert!(code
+            .spans
+            .iter()
+            .any(|s| s.text == "fn" && s.style == StyleKey::Accent));
+        let close = renderer.push_line("```");
+        assert_eq!(close.text(), "└");
+        let after = renderer.push_line("after");
+        assert_eq!(after.text(), "after");
+    }
+
+    #[test]
+    fn settle_boundary_commits_complete_lines() {
+        assert_eq!(settle_boundary("hello\nworld", 0, 80), 6);
+        assert_eq!(settle_boundary("hello\nworld", 6, 80), 6);
+        assert_eq!(settle_boundary("hello\n", 0, 80), 6);
+    }
+
+    #[test]
+    fn settle_boundary_splits_long_lines_at_words() {
+        let text = "word ".repeat(40);
+        let boundary = settle_boundary(&text, 0, 20);
+        assert!(boundary > 0 && boundary <= 20);
+        assert!(text[..boundary].ends_with(' '));
+    }
+
+    #[test]
+    fn settle_boundary_waits_for_open_markup() {
+        let text = format!("*{}", "bold ".repeat(40));
+        assert_eq!(settle_boundary(&text, 0, 20), 0);
+    }
+
+    #[test]
+    fn settle_boundary_hard_breaks_a_long_word() {
+        let text = "x".repeat(200);
+        assert_eq!(settle_boundary(&text, 0, 32), 32);
     }
 
     #[test]

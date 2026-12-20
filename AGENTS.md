@@ -49,6 +49,10 @@ Use `--model mock/echo` for offline testing. Never require a real API key or net
 - Return `Result` rather than panicking in library code
 - Keep provider-specific logic inside the provider modules, not in tools or the agent loop
 - Keep `.harmusignore` and `.gitignore` handling consistent across `glob`, `grep`, and `ls`
+- Never hold a session lock across provider or tool I/O. Snapshot the history
+  and let the TUI read session state concurrently
+- Keep the TUI event loop non-blocking. Workers send `UiMsg` over the channel;
+  the UI thread drains it, coalesces deltas, and redraws only dirty state
 
 **TypeScript**
 
@@ -77,6 +81,7 @@ Use `--model mock/echo` for offline testing. Never require a real API key or net
 | Looking for | Go to |
 | --- | --- |
 | Built-in tools (read, write, edit, bash, glob, grep, ls) | `crates/harmus-core` |
+| TUI event loop, transcript, rendering | `crates/harmus-tui` (`main.rs`, `transcript.rs`, `render.rs`) |
 | CLI commands and config | `packages/harmus` |
 | Plugin API | `packages/harmus-plugin-sdk` |
 | Example plugin | `examples/plugins/word-count` |

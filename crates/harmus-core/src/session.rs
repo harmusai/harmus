@@ -263,10 +263,6 @@ impl Session {
         *self.model_id.lock().unwrap() = id.to_string();
     }
 
-    pub(crate) fn lock_messages(&self) -> std::sync::MutexGuard<'_, Vec<Message>> {
-        self.messages.lock().unwrap()
-    }
-
     pub fn name(&self) -> Option<String> {
         self.name.lock().unwrap().clone()
     }

@@ -180,7 +180,7 @@ Inside the TUI:
 
 | Key / command | Action |
 | --- | --- |
-| `Esc` / `Ctrl+C` | cancels a running turn; quits when idle |
+| `Esc` / `Ctrl+C` | cancels a running turn; quits when idle. A second Esc quits immediately while cancelling |
 | `Enter` / `Shift+Enter` | send / insert a newline |
 | `Ctrl+P` / `Ctrl+N` | previous / next input history entry |
 | `Ctrl+O` | expand or collapse tool output |
@@ -198,6 +198,14 @@ Inside the TUI:
 | `/review` | run a read-only review and show findings |
 | `/checkpoint [restore]` | inspect checkpoints or restore agent changes |
 | `/clear` | clear the transcript view |
+
+The TUI stays interactive while a turn runs. The status line reports the
+current state (planning, generating, running a tool, waiting for approval,
+verifying, cancelling, ready, cancelled, failed), and the prompt keeps
+accepting input. Responses stream into the terminal scrollback as they arrive,
+so the terminal's own paging keys keep working. Resizing the terminal reflows
+the layout and re-renders the transcript. Terminal raw mode and the cursor are
+restored after a normal exit, a cancellation, and errors.
 | `/quit` | leave |
 
 ## Environment variables (full list)
