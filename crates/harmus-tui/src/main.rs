@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use transcript::{Entry, EntryKind, Transcript};
 
-const FOOTER_HEIGHT: u16 = 8;
+const FOOTER_HEIGHT: u16 = 7;
 /// How often the pump drains worker messages while something is happening.
 const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 /// The spinner changes at this rate; the rest of the status line is cached.
@@ -51,8 +51,13 @@ const MAX_BATCH_ROWS: usize = 256;
 const BACKGROUND_GRACE: Duration = Duration::from_secs(30);
 const CANCEL_REPEAT: Duration = Duration::from_millis(300);
 const CANCEL_GRACE: Duration = Duration::from_millis(800);
-const DEFAULT_DETAIL: &str =
-    " Enter sends · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancels";
+const IDLE_DETAIL: &str =
+    " Enter sends · Ctrl+J newline · Ctrl+P/N history · Ctrl+O expand · Esc quits";
+const IDLE_DETAIL_NARROW: &str = " Enter sends · Ctrl+J newline · Esc quits";
+const IDLE_DETAIL_COMPACT: &str = " Enter sends · Ctrl+J newline · Esc";
+const IDLE_DETAIL_TINY: &str = " Esc quits · Ctrl+O expand";
+const DRAFT_DETAIL: &str = " Enter sends · Ctrl+J newline · Esc clears · Ctrl+O expand";
+const RUNNING_DETAIL: &str = " typing works · Enter queues · Esc cancels";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Clone)]
@@ -61,13 +66,12 @@ struct Ui {
     dirty: Rc<Cell<bool>>,
     running: Rc<Cell<bool>>,
     spinner: Rc<Cell<usize>>,
-    approval: Rc<RefCell<Option<mpsc::Sender<bool>>>>,
+    approval: Rc<RefCell<Option<PendingApproval>>>,
     queued: Rc<RefCell<Option<String>>>,
     activity: Rc<RefCell<Option<String>>>,
     last_status: Rc<RefCell<String>>,
     tokens: Rc<RefCell<(usize, u64)>>,
     tokens_at: Rc<Cell<Instant>>,
-    kind: Rc<RefCell<(String, String)>>,
     replay_at: Rc<Cell<Option<Instant>>>,
     pump_scheduled: Rc<Cell<bool>>,
     last_spinner: Rc<Cell<Instant>>,
@@ -89,7 +93,6 @@ impl Ui {
             last_status: Rc::new(RefCell::new(String::new())),
             tokens: Rc::new(RefCell::new((usize::MAX, 0))),
             tokens_at: Rc::new(Cell::new(Instant::now() - STATUS_REFRESH * 2)),
-            kind: Rc::new(RefCell::new((String::new(), String::new()))),
             replay_at: Rc::new(Cell::new(None)),
             pump_scheduled: Rc::new(Cell::new(false)),
             last_spinner: Rc::new(Cell::new(Instant::now())),
@@ -164,6 +167,7 @@ impl Ui {
 }
 
 type SharedSession = Rc<RefCell<Arc<Session>>>;
+type PendingApproval = (ApprovalRequest, mpsc::Sender<bool>);
 
 enum UiMsg {
     Event(AgentEvent),
@@ -309,6 +313,8 @@ fn main() -> opentui::Result<()> {
 
     let session: SharedSession = Rc::new(RefCell::new(session));
 
+    pin_footer_to_bottom();
+
     let mut options = AppOptions {
         exit_on_ctrl_c: false,
         ..AppOptions::default()
@@ -323,10 +329,9 @@ fn main() -> opentui::Result<()> {
     let status = Text::new(&app, "").fg(theme.muted);
     let detail = Text::new(&app, "").fg(theme.muted);
     let prompt = Textarea::new(&app)
-        .placeholder("Ask Harmus…  Enter sends · Shift+Enter newline · /help")
+        .placeholder("Ask Harmus…")
         .height(3)
         .bind("enter", EditorAction::Submit)
-        .bind("linefeed", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .bind("ctrl+j", EditorAction::Newline);
     app.root()
@@ -357,28 +362,31 @@ fn main() -> opentui::Result<()> {
         theme,
     };
 
-    // Banner and any resumed transcript.
+    // Banner and any resumed transcript. Only the banner is marked as the
+    // header, so a later /resume replaces the conversation without leaving
+    // the previous session list behind.
     {
         let session = session.borrow().clone();
         ui.info(format!(
-            "Harmus v{} · model {} · {}",
+            "Harmus v{} · {}",
             harmus_core::VERSION,
-            session.model_id(),
-            cwd.display()
+            session.model_id()
         ));
         ui.info(format!(
-            "{} markdown context file(s) · /help for commands · Esc cancels a run or quits",
-            session.context_files.len()
+            "{} · {}",
+            cwd.display(),
+            plural(session.context_files.len(), "context file")
         ));
+        ui.transcript.borrow_mut().mark_header();
         if resumed.is_some() {
-            ui.info(format!(
-                "resumed session {} — {} message(s)",
-                session.id,
-                session.message_count()
-            ));
             ui.transcript
                 .borrow_mut()
                 .load(transcript_entries(&session));
+            ui.info(format!(
+                "resumed session {} — {}",
+                session.id,
+                plural(session.message_count(), "message")
+            ));
         }
     }
     apply_layout(&state);
@@ -394,6 +402,13 @@ fn main() -> opentui::Result<()> {
     )?;
     state.ui.dirty.set(false);
 
+    {
+        let st = state.clone();
+        prompt
+            .clone()
+            .on_change(move |_cx, _text| refresh_detail(&st));
+    }
+
     // Submit handler.
     {
         let st = state.clone();
@@ -402,14 +417,38 @@ fn main() -> opentui::Result<()> {
             if line.is_empty() {
                 return;
             }
-            if let Some(reply) = st.ui.approval.borrow_mut().take() {
-                let approved = matches!(line.to_lowercase().as_str(), "y" | "yes");
-                let _ = reply.send(approved);
-                st.prompt.set_text("");
-                st.ui.notice(if approved { "approved" } else { "denied" });
-                st.ui.set_activity(None);
-                st.detail.set_text(detail_for(st.footer.terminal_size().0));
-                schedule(cx.app(), &st);
+            let pending = st.ui.approval.borrow_mut().take();
+            if let Some((request, reply)) = pending {
+                let answer = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                let approved = match answer.as_str() {
+                    "y" | "yes" => Some(true),
+                    "n" | "no" => Some(false),
+                    _ => None,
+                };
+                if let Some(approved) = approved {
+                    let _ = reply.send(approved);
+                    st.prompt.set_text("");
+                    st.ui.notice(format!(
+                        "{}: {}",
+                        if approved { "approved" } else { "denied" },
+                        one_line(&request.command)
+                    ));
+                    st.ui.set_activity(None);
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                } else {
+                    // Keep the approval pending and treat this as the next
+                    // prompt, not as a silent denial.
+                    *st.ui.approval.borrow_mut() = Some((request, reply));
+                    *st.ui.queued.borrow_mut() = Some(line);
+                    st.prompt.set_text("");
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                }
                 return;
             }
             if line.starts_with('/') {
@@ -417,6 +456,7 @@ fn main() -> opentui::Result<()> {
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
                 handle_command(cx, &st, line);
+                schedule(cx.app(), &st);
                 return;
             }
             if st.ui.running.get() {
@@ -424,7 +464,7 @@ fn main() -> opentui::Result<()> {
                 // current turn finishes.
                 *st.ui.queued.borrow_mut() = Some(line);
                 st.prompt.set_text("");
-                st.detail.set_text("queued · Esc cancels the current turn");
+                refresh_detail(&st);
                 schedule(cx.app(), &st);
                 return;
             }
@@ -441,8 +481,9 @@ fn main() -> opentui::Result<()> {
         app.on_key_capture(move |cx, key| {
             if key.matches("escape") || key.matches("ctrl+c") {
                 let now = Instant::now();
+                let may_clear_draft = key.matches("escape");
                 if st.ui.running.get() {
-                    if let Some(reply) = st.ui.approval.borrow_mut().take() {
+                    if let Some((_, reply)) = st.ui.approval.borrow_mut().take() {
                         let _ = reply.send(false);
                     }
                     let already = st.session.borrow().cancel.swap(true, Ordering::Relaxed);
@@ -458,7 +499,6 @@ fn main() -> opentui::Result<()> {
                         cx.quit();
                     } else {
                         st.ui.set_activity(Some("cancelling".into()));
-                        st.detail.set_text(" cancelling — Esc again quits");
                         update_status(&st, now, true);
                         schedule(cx.app(), &st);
                     }
@@ -471,6 +511,10 @@ fn main() -> opentui::Result<()> {
                 {
                     // The turn ended while Esc was in flight; do not quit on it.
                     st.ui.cancel_at.set(None);
+                } else if may_clear_draft && !st.prompt.text().trim().is_empty() {
+                    st.prompt.set_text("");
+                    st.history.borrow_mut().reset();
+                    refresh_detail(&st);
                 } else {
                     check(cx, st.footer.leave());
                     cx.quit();
@@ -481,24 +525,22 @@ fn main() -> opentui::Result<()> {
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+o") {
-                let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+                st.ui.transcript.borrow_mut().toggle_expand();
                 st.ui.request_replay();
-                st.detail.set_text(if expanded {
-                    " tool output expanded"
-                } else {
-                    " tool output collapsed"
-                });
+                refresh_detail(&st);
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+p") {
                 if let Some(text) = st.history.borrow_mut().previous(&st.prompt.text()) {
                     st.prompt.set_text(&text);
                 }
+                refresh_detail(&st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+n") {
                 if let Some(text) = st.history.borrow_mut().next() {
                     st.prompt.set_text(&text);
                 }
+                refresh_detail(&st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+g") {
                 st.ui.begin_background();
@@ -540,7 +582,7 @@ fn start_turn(app: &App, st: &AppState, text: String) {
     st.ui.set_activity(None);
     st.ui.cancel_at.set(None);
     st.ui.last_spinner.set(Instant::now());
-    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    refresh_detail(st);
     spawn_turn(
         st.tx.clone(),
         st.session.borrow().clone(),
@@ -586,14 +628,17 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 st.ui.push(Entry::new(
                     EntryKind::Verification { ok: report.ok },
                     "",
-                    report.render(),
+                    cap_lines(report.render(), 200, "verification output truncated"),
                 ));
             }
             UiMsg::Review(Ok(report)) => {
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
-                st.ui
-                    .push(Entry::new(EntryKind::Review, "", report.render()));
+                st.ui.push(Entry::new(
+                    EntryKind::Review,
+                    "",
+                    cap_lines(report.render(), 300, "review truncated"),
+                ));
             }
             UiMsg::Review(Err(e)) => {
                 st.ui.running.set(false);
@@ -619,18 +664,21 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 st.ui.error(format!("compaction failed: {e}"));
             }
             UiMsg::Approval(request, reply) => {
+                // The model's turn ended at the tool call, so the approval
+                // notice can end the message instead of waiting behind it.
+                st.ui.transcript.borrow_mut().finalize_stream();
                 st.ui.push(Entry::new(
                     EntryKind::Notice,
                     "",
                     format!(
-                        "approval needed ({}): {}\n  type y or n and press Enter",
-                        request.detail, request.command
+                        "approval needed ({}): {}",
+                        request.detail,
+                        one_line(&request.command)
                     ),
                 ));
-                *st.ui.approval.borrow_mut() = Some(reply);
+                *st.ui.approval.borrow_mut() = Some((request, reply));
                 st.ui.set_activity(Some("awaiting approval".into()));
-                st.detail
-                    .set_text(" approval needed — type y or n and press Enter");
+                refresh_detail(st);
             }
             UiMsg::Entries(entries) => {
                 st.ui.end_background();
@@ -646,7 +694,8 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     }
 
     if completed {
-        if let Some(text) = st.ui.queued.borrow_mut().take() {
+        let queued = st.ui.queued.borrow_mut().take();
+        if let Some(text) = queued {
             start_turn(cx.app(), st, text);
             changed = true;
         }
@@ -699,9 +748,17 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
     let completed = match result {
         Ok(outcome) => {
             let usage = outcome.usage;
+            let tools = if outcome.tool_calls > 0 {
+                format!(" · {}", plural(outcome.tool_calls as usize, "tool"))
+            } else {
+                String::new()
+            };
             st.ui.info(format!(
-                "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
-                outcome.turns, outcome.tool_calls, usage.input_tokens, usage.output_tokens
+                "done · {}{} · {} in / {} out",
+                plural(outcome.turns as usize, "turn"),
+                tools,
+                usage.input_tokens,
+                usage.output_tokens
             ));
             match outcome.verified {
                 Some(false) => st
@@ -711,8 +768,8 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
                 None => {
                     if !outcome.changes.is_empty() {
                         st.ui.notice(format!(
-                            "{} file(s) changed; these changes are unverified",
-                            outcome.changes.len()
+                            "{} changed; unverified",
+                            plural(outcome.changes.len(), "file")
                         ));
                     }
                 }
@@ -743,7 +800,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
             st.ui.notice("the queued message is back in the input box");
         }
     }
-    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    refresh_detail(st);
     st.ui.dirty.set(true);
     completed
 }
@@ -761,8 +818,7 @@ fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>
             ));
             st.ui.request_replay();
             st.ui.tokens.borrow_mut().0 = usize::MAX;
-            st.ui.kind.borrow_mut().0.clear();
-            st.detail.set_text(detail_for(st.footer.terminal_size().0));
+            refresh_detail(st);
             app.focus(&st.prompt);
         }
         Err(error) => st.ui.error(format!("resume failed: {error}")),
@@ -783,7 +839,7 @@ fn apply_event(st: &AppState, event: AgentEvent) {
             st.ui
                 .transcript
                 .borrow_mut()
-                .push_tool_start(&name, format!("{name} — {}", truncate_chars(&preview, 100)));
+                .push_tool_start(&name, truncate_chars(&preview, 100));
             st.ui
                 .set_activity(Some(format!("{name} · {}", truncate_chars(&preview, 48))));
         }
@@ -793,11 +849,10 @@ fn apply_event(st: &AppState, event: AgentEvent) {
             error,
             duration_ms,
         } => {
-            let _ = duration_ms;
             st.ui
                 .transcript
                 .borrow_mut()
-                .finish_tool(&name, output, error);
+                .finish_tool_at(&name, output, error, duration_ms);
             st.ui.set_activity(None);
         }
         AgentEvent::Plan { plan } => {
@@ -860,8 +915,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 "/expand — toggle collapsed tool output (Ctrl+O)",
                 "/clear — clear the transcript view",
                 "/quit — leave (Esc also works)",
-                "keys: Enter send · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancel",
-                "typing keeps working during a turn; Enter queues one follow-up",
+                "keys: Enter send · Ctrl+J or Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand",
+                "Esc cancels a turn, clears a draft, or quits; typing keeps working during a turn",
             ] {
                 st.ui.info(text.to_string());
             }
@@ -871,7 +926,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 st.ui
                     .info(format!("current model: {}", st.session.borrow().model_id()));
             } else if st.ui.running.get() {
-                st.ui.error("a turn is running — Esc cancels it before switching models");
+                st.ui
+                    .error("a turn is running — Esc cancels it before switching models");
             } else {
                 let want = rest.trim();
                 match st.config.resolve_model(Some(want)) {
@@ -879,10 +935,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                         let current = st.session.borrow().clone();
                         current.set_model_id(&resolved.id());
                         current.set_context_window(st.config.context_window_for(&resolved));
-                        st.ui.kind.borrow_mut().0.clear();
                         st.ui.tokens.borrow_mut().0 = usize::MAX;
-                        st.ui
-                            .info(format!("model switched to {}", resolved.id()));
+                        st.ui.info(format!("model switched to {}", resolved.id()));
                         update_status(st, Instant::now(), true);
                     }
                     Err(error) => st.ui.error(format!("model switch failed: {error}")),
@@ -941,7 +995,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
         }
         "/context" => {
             for file in st.session.borrow().context_files.iter() {
-                st.ui.info(format!("{} [{}]", file.path.display(), file.role));
+                st.ui
+                    .info(format!("{} [{}]", file.path.display(), file.role));
             }
         }
         "/status" => {
@@ -949,18 +1004,18 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             let usage = current.usage_snapshot();
             let tokens =
                 harmus_core::compact::history_tokens(&current.messages(), &current.system_prompt);
+            st.ui
+                .info(format!("session {} · {}", current.id, current.model_id()));
             st.ui.info(format!(
-                "session {} · model {} · {} message(s) · {} / {} tokens ({:.0}%) · {} in / {} out",
-                current.id,
-                current.model_id(),
-                current.message_count(),
+                "{} · ctx {} / {} ({:.0}%) · {} in / {} out",
+                plural(current.message_count(), "message"),
                 tokens,
                 current.context_window(),
                 tokens as f64 / current.context_window().max(1) as f64 * 100.0,
                 usage.input_tokens,
                 usage.output_tokens
             ));
-            st.ui.info(format!("transcript: {}", current.path.display()));
+            st.ui.info(format!("transcript {}", current.path.display()));
             if let Some(plan) = current.plan() {
                 st.ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
             }
@@ -1053,33 +1108,89 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
 }
 
 fn apply_layout(st: &AppState) {
-    let (width, height) = st.footer.terminal_size();
-    let (prompt_height, footer_height) = if height >= 12 {
-        (3, FOOTER_HEIGHT)
+    let (_width, height) = st.footer.terminal_size();
+    let (prompt_height, footer_height, show_status, show_detail) = if height >= 7 {
+        (3, FOOTER_HEIGHT, true, true)
     } else if height >= 6 {
-        (2, 6)
+        (2, 6, true, true)
+    } else if height >= 5 {
+        (1, 5, true, true)
+    } else if height >= 4 {
+        (1, 4, true, false)
+    } else if height >= 3 {
+        (1, 3, false, false)
     } else {
-        (1, height.max(3))
+        (1, height.max(1), false, false)
     };
     let _ = st.prompt.height(prompt_height);
+    let _ = st.status.visible(show_status);
+    let _ = st.detail.visible(show_detail);
     if st.footer.footer_height() != footer_height {
         let _ = st.footer.set_footer_height(footer_height);
     }
-    let idle = !st.ui.running.get()
-        && st.ui.approval.borrow().is_none()
-        && st.ui.queued.borrow().is_none();
-    if idle {
-        st.detail.set_text(detail_for(width));
-    }
+    refresh_detail(st);
 }
 
-fn detail_for(width: u16) -> &'static str {
-    if width < 30 {
-        " Esc · Ctrl+O"
+/// Keeps the footer hint in step with the turn, the approval prompt, and the
+/// draft. A hint that names a key the current state ignores is worse than no
+/// hint at all.
+fn refresh_detail(st: &AppState) {
+    let width = st.footer.terminal_size().0;
+    let approval = st.ui.approval.borrow().clone();
+    let queued = st.ui.queued.borrow().clone();
+    let text = if let Some((request, _)) = approval {
+        let command = one_line(&request.command);
+        let queued = if queued.is_some() { " · queued" } else { "" };
+        if width < 56 {
+            format!(
+                " y/n: {} · Esc cancels",
+                truncate_chars(&command, width.saturating_sub(22) as usize)
+            )
+        } else {
+            format!(
+                " approval: {} — y/n + Enter{queued} · Esc cancels",
+                truncate_chars(&command, width.saturating_sub(34) as usize)
+            )
+        }
+    } else if st.ui.running.get() {
+        if st.ui.activity.borrow().as_deref() == Some("cancelling") {
+            " cancelling — Esc again quits".to_string()
+        } else if let Some(text) = queued {
+            if width < 56 {
+                " queued · Esc cancels".to_string()
+            } else {
+                format!(
+                    " queued: {} · Esc cancels",
+                    truncate_chars(&one_line(&text), width.saturating_sub(24) as usize)
+                )
+            }
+        } else if width < 34 {
+            " Esc cancels".to_string()
+        } else if width < 56 {
+            " typing works · Esc cancels".to_string()
+        } else {
+            RUNNING_DETAIL.to_string()
+        }
+    } else if !st.prompt.text().trim().is_empty() {
+        if width < 34 {
+            " Esc clears · Enter sends".to_string()
+        } else if width < 56 {
+            " Enter sends · Ctrl+J · Esc clears".to_string()
+        } else {
+            DRAFT_DETAIL.to_string()
+        }
+    } else if width < 34 {
+        IDLE_DETAIL_TINY.to_string()
+    } else if width < 56 {
+        IDLE_DETAIL_COMPACT.to_string()
     } else if width < 88 {
-        " Esc cancels · Ctrl+O expand"
+        IDLE_DETAIL_NARROW.to_string()
     } else {
-        DEFAULT_DETAIL
+        IDLE_DETAIL.to_string()
+    };
+    let text = truncate_chars(&text, content_width(st));
+    if st.detail.text() != text {
+        st.detail.set_text(text);
     }
 }
 
@@ -1090,7 +1201,18 @@ fn content_width(st: &AppState) -> usize {
 fn replay(st: &AppState) -> opentui::Result<()> {
     // Best effort: before the terminal is writable there is nothing to clear.
     let _ = st.footer.reset_for_replay(true);
-    let rows = st.ui.transcript.borrow_mut().replay(content_width(st));
+    let visible = if st.footer.is_split() {
+        st.footer
+            .terminal_size()
+            .1
+            .saturating_sub(st.footer.footer_height()) as usize
+    } else {
+        0
+    };
+    let rows = render::pad_rows(
+        st.ui.transcript.borrow_mut().replay(content_width(st)),
+        visible,
+    );
     if rows.is_empty() {
         // The reset cleared the screen. A zero-row snapshot asks the footer to
         // paint again; without it an empty transcript would stay blank.
@@ -1141,25 +1263,12 @@ fn update_status(st: &AppState, now: Instant, force: bool) {
     let tokens = st.ui.tokens.borrow().1;
 
     let model = current.model_id();
-    let kind = {
-        let mut cache = st.ui.kind.borrow_mut();
-        if cache.0 != model {
-            let kind = st
-                .config
-                .resolve_model(Some(&model))
-                .map(|resolved| format!("{:?}", resolved.kind()).to_lowercase())
-                .unwrap_or_else(|_| "api".to_string());
-            *cache = (model.clone(), kind);
-        }
-        cache.1.clone()
-    };
     let plan = current.plan().map(|plan| plan.summary_line());
     let usage = current.usage_snapshot();
     let activity = st.ui.activity.borrow().clone();
     let spinner = SPINNER[st.ui.spinner.get() % SPINNER.len()];
     let line = status_line(&StatusInfo {
         model: &model,
-        provider_kind: &kind,
         context_percent: tokens as f64 / current.context_window().max(1) as f64 * 100.0,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -1167,13 +1276,13 @@ fn update_status(st: &AppState, now: Instant, force: bool) {
         spinner,
         activity: activity.as_deref(),
         plan: plan.as_deref(),
-        session: Some(&current.id),
     });
     let line = truncate_chars(&line, content_width(st));
     if st.ui.last_status.borrow().as_str() != line {
         st.status.set_text(line.clone());
         *st.ui.last_status.borrow_mut() = line;
     }
+    refresh_detail(st);
 }
 
 fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
@@ -1229,7 +1338,7 @@ fn transcript_entries(session: &Session) -> Vec<Entry> {
                     let preview = harmus_core::tools::input_preview(&name, &input);
                     entries.push(Entry::tool(
                         name.clone(),
-                        format!("{name} — {}", truncate_chars(&preview, 100)),
+                        truncate_chars(&preview, 100),
                         "",
                         false,
                         false,
@@ -1473,7 +1582,11 @@ fn spawn_diff(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, only: Option<Strin
         let entries = if diff.trim().is_empty() {
             vec![Entry::new(EntryKind::Info, "", "no changes to show")]
         } else {
-            vec![Entry::new(EntryKind::Diff, "", diff)]
+            vec![Entry::new(
+                EntryKind::Diff,
+                "",
+                cap_lines(diff, 400, "diff truncated; /diff <path> for one file"),
+            )]
         };
         let _ = tx.send(UiMsg::Entries(entries));
     });
@@ -1485,21 +1598,41 @@ fn spawn_sessions(tx: mpsc::Sender<UiMsg>, root: PathBuf) {
         let sessions = session::list_sessions(&root);
         if sessions.is_empty() {
             entries.push(Entry::new(EntryKind::Info, "", "no saved sessions"));
+        } else {
+            entries.push(Entry::new(
+                EntryKind::Info,
+                "",
+                "recent sessions · /resume <id> to continue",
+            ));
         }
         for summary in sessions.iter().take(12) {
+            let name = summary
+                .name
+                .clone()
+                .unwrap_or_else(|| summary.model.clone());
+            let preview = truncate_chars(&one_line(&summary.preview), 50);
+            let preview = if preview.is_empty() {
+                String::new()
+            } else {
+                format!(" · {preview}")
+            };
             entries.push(Entry::new(
                 EntryKind::Info,
                 "",
                 format!(
-                    "{} · {} · {} msgs · {}",
+                    "{} · {} · {}{}",
                     summary.id,
-                    summary
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| summary.model.clone()),
-                    summary.message_count,
-                    summary.preview
+                    name,
+                    plural(summary.message_count, "message"),
+                    preview
                 ),
+            ));
+        }
+        if sessions.len() > 12 {
+            entries.push(Entry::new(
+                EntryKind::Info,
+                "",
+                format!("… {}", plural(sessions.len() - 12, "older session")),
             ));
         }
         let _ = tx.send(UiMsg::Entries(entries));
@@ -1575,6 +1708,43 @@ fn spawn_resume(tx: mpsc::Sender<UiMsg>, config: Config, cwd: PathBuf, id: Strin
         })();
         let _ = tx.send(UiMsg::Resumed(Box::new(result)));
     });
+}
+
+/// Places the cursor on the last row before the app starts. OpenTUI seeds the
+/// split footer at the cursor row, so starting anywhere above the bottom
+/// leaves the footer floating with dead rows below it.
+fn pin_footer_to_bottom() {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    if let Ok((_, rows)) = opentui::term::size() {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[{rows};1H");
+        let _ = out.flush();
+    }
+}
+
+fn cap_lines(text: String, max: usize, note: &str) -> String {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.by_ref().take(max).collect();
+    if lines.next().is_some() {
+        format!("{}\n… {note}", head.join("\n"))
+    } else {
+        text
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {

@@ -100,10 +100,10 @@ pub struct SubagentOutcome {
 impl SubagentOutcome {
     pub fn render(&self) -> String {
         let mut out = format!(
-            "subagent {}: {} turn(s), {} tool call(s) — {}\n",
+            "subagent {}: {}, {} — {}\n",
             self.role,
-            self.turns,
-            self.tool_calls,
+            crate::util::plural(self.turns as usize, "turn"),
+            crate::util::plural(self.tool_calls as usize, "tool call"),
             if self.success {
                 "completed"
             } else {

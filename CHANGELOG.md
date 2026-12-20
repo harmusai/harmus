@@ -6,6 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Counts read `1 turn`, `2 turns` instead of `1 turn(s)` in the TUI, `ask`,
+  `plugins`, completion reports, and subagent summaries
+- Tool calls report their duration for tools other than `bash`
+
+### Fixed
+
+- `/clear` keeps the banner and pins the prompt to the bottom of the screen
+  instead of leaving the footer floating under the cleared transcript
+- A transcript replay fills the visible rows, so the footer stays at the bottom
+  on short conversations after a resize, Ctrl+L, or `/clear`
+- A prompt typed while an approval is pending is queued without panicking when
+  the turn finishes
+- Provider failures render as one `✗` block with indented recovery text instead
+  of a stray empty `✗` line
+- Tool entries no longer repeat the tool name in the label (`bash bash — ...`)
+- The approval notice ends the model message instead of appearing behind it
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

@@ -7,7 +7,8 @@
 //! operation that touches rows already written.
 
 use crate::render::{
-    render_markdown, settle_boundary, tool_output_lines, MarkdownRenderer, StyleKey, StyledLine,
+    render_markdown, settle_boundary, tool_output_lines, wrap_line, MarkdownRenderer, StyleKey,
+    StyledLine,
 };
 
 pub const MAX_ENTRIES: usize = 1000;
@@ -188,13 +189,16 @@ impl Entry {
                     StyledLine::plain("· ", StyleKey::Accent).with_suffix(line, StyleKey::Muted)
                 })
                 .collect(),
-            EntryKind::Error => self
-                .text
-                .lines()
-                .map(|line| {
-                    StyledLine::plain("✗ ", StyleKey::Error).with_suffix(line, StyleKey::Error)
-                })
-                .collect(),
+            EntryKind::Error => prefixed(
+                self.text
+                    .lines()
+                    .map(|line| StyledLine::plain(line, StyleKey::Error))
+                    .collect(),
+                "✗ ",
+                StyleKey::Error,
+                "  ",
+                StyleKey::Error,
+            ),
             EntryKind::Verification { ok } => {
                 let (mark, style) = if *ok {
                     ("✓ ", StyleKey::Success)
@@ -246,6 +250,8 @@ pub struct Transcript {
     entries: Vec<Entry>,
     committed: usize,
     expand_all: bool,
+    /// Leading entries that survive `load` and `clear` (the banner).
+    header: usize,
     /// Entries produced while a message is streaming. They are inserted after
     /// the message so a notice cannot split it.
     deferred: Vec<Entry>,
@@ -267,18 +273,20 @@ impl Transcript {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
+        let header = self.header.min(self.entries.len());
+        self.entries.truncate(header);
         self.deferred.clear();
         self.committed = 0;
     }
 
+    /// Marks the current entries as the banner that `load` and `clear` keep.
+    pub fn mark_header(&mut self) {
+        self.header = self.entries.len();
+    }
+
     /// Replaces the transcript, as when a session is resumed.
     pub fn load(&mut self, entries: Vec<Entry>) {
-        let header = self
-            .entries
-            .iter()
-            .take_while(|entry| matches!(entry.kind, EntryKind::Info))
-            .count();
+        let header = self.header.min(self.entries.len());
         self.entries.truncate(header);
         self.entries.extend(entries);
         self.deferred.clear();
@@ -305,6 +313,7 @@ impl Transcript {
             let excess = self.entries.len() - MAX_ENTRIES + 1;
             self.entries.drain(0..excess);
             self.committed = self.committed.saturating_sub(excess);
+            self.header = self.header.saturating_sub(excess);
         }
         self.entries.push(entry);
     }
@@ -353,7 +362,20 @@ impl Transcript {
         self.push(Entry::tool(name, label, "", false, false));
     }
 
+    #[cfg(test)]
     pub fn finish_tool(&mut self, name: &str, output: impl Into<String>, error: bool) {
+        self.finish_tool_at(name, output, error, 0);
+    }
+
+    /// Finishes a tool entry and records how long it took. `bash` already
+    /// reports its duration with the exit code, so it is left alone.
+    pub fn finish_tool_at(
+        &mut self,
+        name: &str,
+        output: impl Into<String>,
+        error: bool,
+        duration_ms: u64,
+    ) {
         let output = output.into();
         let position = self.entries.iter().rposition(|entry| {
             matches!(
@@ -364,6 +386,13 @@ impl Transcript {
         if let Some(index) = position {
             let entry = &mut self.entries[index];
             entry.text = output;
+            if duration_ms > 0 && name != "bash" {
+                entry.label = format!(
+                    "{} · {}",
+                    entry.label,
+                    harmus_core::util::format_duration_ms(duration_ms)
+                );
+            }
             entry.kind = EntryKind::Tool {
                 name: name.to_string(),
                 error,
@@ -413,7 +442,7 @@ impl Transcript {
                                 ("  ", StyleKey::Muted)
                             };
                             entry.first = false;
-                            rows.push(line.with_prefix(prefix, style));
+                            rows.extend(wrap_line(line.with_prefix(prefix, style), width));
                         }
                         entry.written = boundary;
                         progressed = true;
@@ -427,7 +456,15 @@ impl Transcript {
                     self.committed += 1;
                 }
                 _ => {
-                    rows.extend(self.entries[index].lines(expand_all));
+                    let lines = self.entries[index].lines(expand_all);
+                    let wrap = !matches!(kind, EntryKind::Diff);
+                    for line in lines {
+                        if wrap {
+                            rows.extend(wrap_line(line, width));
+                        } else {
+                            rows.push(line);
+                        }
+                    }
                     self.committed += 1;
                 }
             }
@@ -497,18 +534,28 @@ mod tests {
     #[test]
     fn tool_entries_wait_until_they_finish() {
         let mut transcript = Transcript::new();
-        transcript.push_tool_start("bash", "bash — echo hi".into());
+        transcript.push_tool_start("bash", "echo hi".into());
         assert!(transcript.flush(80).is_empty());
         transcript.finish_tool("bash", "hi", false);
         let rows = flat(&transcript.flush(80));
-        assert_eq!(rows[0], "● bash  bash — echo hi");
+        assert_eq!(rows[0], "● bash  echo hi");
         assert_eq!(rows[1], "  hi");
+    }
+
+    #[test]
+    fn multiline_errors_use_one_marker() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::Error, "", "boom\n\nRecovery: retry"));
+        let rows = flat(&transcript.flush(80));
+        assert_eq!(rows[0], "✗ boom");
+        assert_eq!(rows[1], "  ");
+        assert_eq!(rows[2], "  Recovery: retry");
     }
 
     #[test]
     fn failed_tool_entries_are_marked() {
         let mut transcript = Transcript::new();
-        transcript.push_tool_start("bash", "bash — false".into());
+        transcript.push_tool_start("bash", "false".into());
         transcript.finish_tool("bash", "exit 1", true);
         let rows = flat(&transcript.flush(80));
         assert!(rows[0].starts_with("✗ bash"));
@@ -527,15 +574,42 @@ mod tests {
     }
 
     #[test]
-    fn load_keeps_the_leading_header() {
+    fn load_keeps_only_the_marked_header() {
         let mut transcript = Transcript::new();
         transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+        transcript.mark_header();
+        transcript.push(Entry::new(EntryKind::Info, "", "session list"));
         transcript.push(Entry::new(EntryKind::User, "", "old"));
         transcript.load(vec![Entry::new(EntryKind::User, "", "resumed")]);
         let rows = flat(&transcript.replay(80));
         assert_eq!(rows[0], "  banner");
         assert!(rows.iter().any(|row| row == "› resumed"));
+        assert!(!rows.iter().any(|row| row.contains("session list")));
         assert!(!rows.iter().any(|row| row.contains("old")));
+    }
+
+    #[test]
+    fn clear_keeps_the_banner() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+        transcript.mark_header();
+        transcript.push(Entry::new(EntryKind::User, "", "old"));
+        transcript.clear();
+        let rows = flat(&transcript.replay(80));
+        assert_eq!(rows, vec!["  banner"]);
+    }
+
+    #[test]
+    fn long_bullets_wrap_with_a_hanging_indent() {
+        let mut transcript = Transcript::new();
+        transcript.begin_assistant();
+        transcript.append_text("- a bullet that is long enough to wrap in a narrow terminal\n");
+        transcript.finalize_stream();
+        let rows = flat(&transcript.flush(30));
+        assert!(rows[0].starts_with("‹ • a bullet"));
+        assert!(rows.len() > 1);
+        assert!(rows[1].starts_with("    "), "{:?}", rows[1]);
+        assert!(!rows[1].contains("•"));
     }
 
     #[test]

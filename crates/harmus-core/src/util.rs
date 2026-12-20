@@ -223,6 +223,15 @@ pub fn truncate_str(s: &str, max: usize) -> String {
     out
 }
 
+/// `1 turn`, `2 turns`.
+pub fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,13 @@ pub struct BashTool;
 /// Combined output cap for the model-facing result.
 const OUTPUT_LIMIT: usize = 100 * 1024;
 
+fn push_line(out: &mut String, line: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(line);
+}
+
 impl Tool for BashTool {
     fn name(&self) -> &'static str {
         "bash"
@@ -47,27 +54,36 @@ impl Tool for BashTool {
             Ok(outcome) => {
                 let mut out = outcome.output.clone();
                 if outcome.timed_out {
-                    out.push_str(&format!("\n[harmus] timed out after {timeout_secs:.0}s"));
+                    push_line(
+                        &mut out,
+                        &format!("[harmus] timed out after {timeout_secs:.0}s"),
+                    );
                     return ToolResult::err(out);
                 }
                 if outcome.cancelled {
-                    out.push_str("\n[harmus] cancelled by user");
+                    push_line(&mut out, "[harmus] cancelled by user");
                     return ToolResult::err(out);
                 }
                 if outcome.truncated {
-                    out.push_str(&format!(
-                        "\n[harmus] output truncated at {}",
-                        crate::util::format_size(OUTPUT_LIMIT as u64)
-                    ));
+                    push_line(
+                        &mut out,
+                        &format!(
+                            "[harmus] output truncated at {}",
+                            crate::util::format_size(OUTPUT_LIMIT as u64)
+                        ),
+                    );
                 }
                 let code = outcome
                     .exit
                     .map(|code| code.to_string())
                     .unwrap_or_else(|| "?".to_string());
-                out.push_str(&format!(
-                    "\n(exit {code}, {})",
-                    crate::util::format_duration_ms(outcome.duration_ms)
-                ));
+                push_line(
+                    &mut out,
+                    &format!(
+                        "(exit {code}, {})",
+                        crate::util::format_duration_ms(outcome.duration_ms)
+                    ),
+                );
                 ToolResult::ok(out)
             }
             Err(e) => ToolResult::err(format!("bash: {e}")),
@@ -87,6 +103,14 @@ mod tests {
         assert!(!r.error, "{}", r.output);
         assert!(r.output.contains("hello"));
         assert!(r.output.contains("(exit 0,"));
+    }
+
+    #[test]
+    fn exit_summary_follows_output_without_a_blank_line() {
+        let dir = std::env::temp_dir();
+        let ctx = ToolCtx::new(dir.clone(), dir);
+        let r = BashTool.execute(&json!({ "command": "printf 'hello\\n'" }), &ctx);
+        assert!(r.output.starts_with("hello\n(exit 0,"), "{:?}", r.output);
     }
 
     #[test]

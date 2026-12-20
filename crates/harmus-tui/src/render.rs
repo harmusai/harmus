@@ -44,6 +44,10 @@ impl StyledLine {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
+    pub fn char_count(&self) -> usize {
+        self.spans.iter().map(|s| s.text.chars().count()).sum()
+    }
+
     /// A line holding one run.
     pub fn plain(text: impl Into<String>, style: StyleKey) -> StyledLine {
         let mut line = StyledLine::default();
@@ -193,9 +197,11 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
 }
 
 /// The end of the longest prefix of `text[written..]` that is safe to commit
-/// to the scrollback. Complete lines are always safe. A long line without a
-/// newline is split at a word boundary so streaming stays visible, but only
-/// when the split leaves inline markup balanced.
+/// to the scrollback. Complete lines are always safe. A long plain paragraph
+/// is split at a word boundary so streaming stays visible, but only when the
+/// split leaves inline markup balanced. Structural lines (lists, headings,
+/// quotes, fences, tables) wait for their newline: splitting them would turn
+/// one bullet or code line into several unrelated markdown lines.
 pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
     let written = written.min(text.len());
     if written >= text.len() {
@@ -204,7 +210,11 @@ pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
     if let Some(newline) = text[written..].find('\n') {
         return written + newline + 1;
     }
-    let width = width.max(16);
+    let line_start = text[..written].rfind('\n').map_or(0, |at| at + 1);
+    if structural_prefix(&text[line_start..]) {
+        return written;
+    }
+    let width = width.saturating_sub(2).max(16);
     let pending = &text[written..];
     let chars: Vec<(usize, char)> = pending.char_indices().collect();
     if chars.len() < width {
@@ -224,6 +234,126 @@ pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
         return written;
     }
     written + cut_byte
+}
+
+/// Markdown lines whose continuation must not be re-parsed as a new line.
+fn structural_prefix(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent >= 4 {
+        return true;
+    }
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    let numbered = {
+        let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
+    };
+    trimmed.starts_with("```")
+        || (hashes > 0 && trimmed[hashes..].starts_with(' '))
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("---")
+        || trimmed.starts_with("***")
+        || numbered
+}
+
+/// Wraps one rendered row to `max` cells, repeating its prefix as a hanging
+/// indent. The scrollback cannot reflow rows the way a terminal reflows soft
+/// wraps, so wrapping here keeps continuation lines aligned under the text.
+pub fn wrap_line(line: StyledLine, max: usize) -> Vec<StyledLine> {
+    let max = max.max(8);
+    if line.char_count() <= max {
+        return vec![line];
+    }
+    let chars: Vec<(char, StyleKey)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.text.chars().map(move |c| (c, span.style)))
+        .collect();
+    let indent = hanging_indent(&chars).min(max / 2);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut first = true;
+    while start < chars.len() {
+        if !first {
+            while start < chars.len() && chars[start].0 == ' ' {
+                start += 1;
+            }
+            if start >= chars.len() {
+                break;
+            }
+        }
+        let limit = if first {
+            max
+        } else {
+            max.saturating_sub(indent).max(8)
+        };
+        let mut end = (start + limit).min(chars.len());
+        if end < chars.len() {
+            if let Some(space) = (start..end).rev().find(|&at| chars[at].0 == ' ') {
+                if space > start {
+                    end = space;
+                }
+            }
+        }
+        while end > start && chars[end - 1].0 == ' ' {
+            end -= 1;
+        }
+        if end <= start {
+            end = (start + limit).min(chars.len());
+        }
+        let mut row = StyledLine::default();
+        if !first {
+            row.push(" ".repeat(indent), StyleKey::Muted);
+        }
+        for &(c, style) in &chars[start..end] {
+            row.push(c.to_string(), style);
+        }
+        rows.push(row);
+        start = end;
+        while start < chars.len() && chars[start].0 == ' ' {
+            start += 1;
+        }
+        first = false;
+    }
+    if rows.is_empty() {
+        vec![line]
+    } else {
+        rows
+    }
+}
+
+fn hanging_indent(chars: &[(char, StyleKey)]) -> usize {
+    let mut pos = chars.iter().take_while(|(c, _)| *c == ' ').count();
+    let mut indent = pos;
+    loop {
+        let rest: String = chars[pos..].iter().take(8).map(|(c, _)| *c).collect();
+        let marker = if [
+            "• ", "▸ ", "│ ", "┌ ", "└ ", "· ", "✗ ", "● ", "◌ ", "‹ ", "› ", "✓ ",
+        ]
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+        {
+            2
+        } else {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && (rest[digits..].starts_with(". ") || rest[digits..].starts_with(") "))
+            {
+                digits + 2
+            } else {
+                break;
+            }
+        };
+        indent += marker;
+        pos += marker;
+        if pos >= chars.len() {
+            break;
+        }
+    }
+    indent
 }
 
 fn inline_balanced(text: &str) -> bool {
@@ -598,7 +728,6 @@ impl History {
 /// Inputs for the status line.
 pub struct StatusInfo<'a> {
     pub model: &'a str,
-    pub provider_kind: &'a str,
     pub context_percent: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -608,10 +737,10 @@ pub struct StatusInfo<'a> {
     /// place of the generic `working` state.
     pub activity: Option<&'a str>,
     pub plan: Option<&'a str>,
-    pub session: Option<&'a str>,
 }
 
-/// Compose the status line.
+/// Compose the status line. The state comes first so a narrow terminal
+/// truncates the least important tail instead of hiding what is happening.
 pub fn status_line(info: &StatusInfo<'_>) -> String {
     let state = match (info.running, info.activity) {
         (true, Some(activity)) => format!("{} {activity}", info.spinner),
@@ -619,21 +748,42 @@ pub fn status_line(info: &StatusInfo<'_>) -> String {
         (false, _) => "ready".to_string(),
     };
     let mut line = format!(
-        "{} · {} · ctx {:.0}% · {} in / {} out",
-        info.model, info.provider_kind, info.context_percent, info.input_tokens, info.output_tokens
+        "{} · {} · ctx {:.0}%",
+        state, info.model, info.context_percent
     );
+    if info.input_tokens > 0 || info.output_tokens > 0 {
+        line.push_str(&format!(
+            " · {} in / {} out",
+            info.input_tokens, info.output_tokens
+        ));
+    }
     if let Some(plan) = info.plan {
         line.push_str(&format!(" · plan {plan}"));
-    }
-    line.push_str(&format!(" · {state}"));
-    if let Some(session) = info.session {
-        line.push_str(&format!(" · {session}"));
     }
     line
 }
 
+/// Fills `rows` to `visible` with blank rows. A replay starts the scrollback
+/// at the top of the screen, so short transcripts need the filler to keep the
+/// footer at the bottom.
+pub fn pad_rows(mut rows: Vec<StyledLine>, visible: usize) -> Vec<StyledLine> {
+    if rows.len() < visible {
+        rows.resize_with(visible, StyledLine::default);
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn padding_fills_short_transcripts() {
+        let padded = pad_rows(vec![StyledLine::plain("one", StyleKey::Text)], 3);
+        assert_eq!(padded.len(), 3);
+        assert_eq!(padded[0].text(), "one");
+        assert_eq!(padded[2].text(), "");
+    }
+
     use super::*;
 
     #[test]
@@ -711,7 +861,6 @@ mod tests {
     fn status_line_reports_usage_and_state() {
         let line = status_line(&StatusInfo {
             model: "anthropic/claude",
-            provider_kind: "api",
             context_percent: 42.4,
             input_tokens: 1200,
             output_tokens: 340,
@@ -719,21 +868,18 @@ mod tests {
             spinner: "⠋",
             activity: None,
             plan: Some("1/3 done"),
-            session: Some("abc123"),
         });
+        assert!(line.starts_with("⠋ working"));
         assert!(line.contains("anthropic/claude"));
         assert!(line.contains("ctx 42%"));
         assert!(line.contains("1200 in / 340 out"));
-        assert!(line.contains("working"));
         assert!(line.contains("1/3 done"));
-        assert!(line.contains("abc123"));
     }
 
     #[test]
     fn status_line_shows_the_active_tool() {
         let line = status_line(&StatusInfo {
             model: "mock/echo",
-            provider_kind: "local",
             context_percent: 1.0,
             input_tokens: 0,
             output_tokens: 0,
@@ -741,10 +887,32 @@ mod tests {
             spinner: "⠙",
             activity: Some("bash · cargo test"),
             plan: None,
-            session: None,
         });
-        assert!(line.contains("⠙ bash · cargo test"));
+        assert!(line.starts_with("⠙ bash · cargo test"));
         assert!(!line.contains("working"));
+        assert!(!line.contains("0 in / 0 out"));
+    }
+
+    #[test]
+    fn wrap_line_repeats_the_prefix_as_a_hanging_indent() {
+        let line = StyledLine::plain(
+            "  • the quick brown fox jumps over the lazy dog",
+            StyleKey::Text,
+        );
+        let rows = wrap_line(line, 24);
+        assert!(rows.len() > 1);
+        assert!(rows[0].text().starts_with("  • "));
+        for row in &rows[1..] {
+            assert!(row.text().starts_with("    "), "{:?}", row.text());
+        }
+    }
+
+    #[test]
+    fn settle_boundary_keeps_structural_lines_whole() {
+        let text = "- a bullet that is long enough to need wrapping in a narrow terminal";
+        assert_eq!(settle_boundary(text, 0, 20), 0);
+        let code = "```rust fn main() { println!(\"long\"); }";
+        assert_eq!(settle_boundary(code, 0, 20), 0);
     }
 
     #[test]
@@ -789,7 +957,7 @@ mod tests {
     #[test]
     fn settle_boundary_hard_breaks_a_long_word() {
         let text = "x".repeat(200);
-        assert_eq!(settle_boundary(&text, 0, 32), 32);
+        assert_eq!(settle_boundary(&text, 0, 32), 30);
     }
 
     #[test]
