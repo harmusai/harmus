@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Linux release binaries are built inside Ubuntu 20.04 with a pinned Rust
+  toolchain, so `harmus-core` and `harmus-tui` need glibc 2.31 instead of the
+  newer glibc of `ubuntu-latest`. This removes the `GLIBC_2.43 not found`
+  failure in GitHub Codespaces and other hosts with glibc 2.39. The release
+  workflow checks the symbol versions and dynamic dependencies of both
+  binaries, then runs the packaged archives on glibc 2.39 for x86_64 and ARM64
+  before publishing.
 - Release builds fetch the correct OpenTUI native library on macOS
   (`darwin-arm64`/`darwin-x64`) and Windows (`windows-x64`/`windows-arm64`),
   and the Windows build extracts the archive and hands cargo a native

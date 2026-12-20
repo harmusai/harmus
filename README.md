@@ -44,8 +44,9 @@ the matching GitHub release when one exists. If no verified archive is
 available they fall back to a locked source build (installing the Rust
 toolchain only in that case). `harmus` and `harmus-core` are placed on your
 `PATH` inside `~/.harmus/bin`; on Linux and macOS the prebuilt `harmus-tui`
-is installed too. Windows currently uses the CLI (`harmus ask`, `harmus
-review`) while the TUI is built from source on Unix hosts.
+is installed too. Linux archives target glibc 2.31 or newer on x86_64 and
+ARM64. Windows currently uses the CLI (`harmus ask`, `harmus review`) while
+the TUI is built from source on Unix hosts.
 
 ```sh
 sh install.sh --tag v0.3.0      # explicit release

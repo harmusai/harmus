@@ -10,19 +10,100 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  # Linux binaries are linked inside Ubuntu 20.04 (glibc 2.31) rather than on
+  # ubuntu-latest, whose newer glibc would raise the minimum version callers
+  # need. The container runs natively on both the x64 and ARM64 runners.
+  build-linux:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:20.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+
+    steps:
+      # The container has no git, so install checkout's prerequisites first.
+      - name: Install build prerequisites
+        shell: bash
+        run: |
+          set -eu
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils ca-certificates curl build-essential git unzip
+
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          set -eu
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          cd crates
+          eval "$(sh ../scripts/fetch-opentui-native.sh)"
+          cargo build --release --locked -p harmus-core -p harmus-tui
+
+      - name: Verify glibc baseline and dynamic dependencies
+        shell: bash
+        run: |
+          set -eu
+          ldd --version | head -n 1
+          sh scripts/check-linux-glibc.sh \
+            crates/target/release/harmus-core \
+            crates/target/release/harmus-tui
+
+      - name: Package
+        shell: bash
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          [ -n "$VERSION" ] || VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/Cargo.toml | head -n 1)"
+          PKG="dist/package"
+          rm -rf dist
+          mkdir -p "$PKG"
+          cp crates/target/release/harmus-core "$PKG/"
+          cp crates/target/release/harmus-tui "$PKG/"
+          cp README.md LICENSE CHANGELOG.md "$PKG/"
+          # The statically linked OpenTUI renderer bundles FFmpeg (LGPL) and
+          # other third-party code; ship its notices with the binaries.
+          mkdir -p "$PKG/licenses/opentui"
+          for notice in crates/opentui-native/lib/LICENSE* \
+            crates/opentui-native/lib/PATENTS-* \
+            crates/opentui-native/lib/AUTHORS-* \
+            crates/opentui-native/lib/FFMPEG-SOURCE.md; do
+            if [ -f "$notice" ]; then
+              cp "$notice" "$PKG/licenses/opentui/"
+            fi
+          done
+          ASSET="harmus-${VERSION}-${{ matrix.target }}.tar.gz"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          find "$PKG" -exec touch -d "@$SOURCE_DATE_EPOCH" {} +
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$SOURCE_DATE_EPOCH" -czf "dist/$ASSET" -C "$PKG" .
+          ( cd dist && sha256sum "$ASSET" > "$ASSET.sha256" )
+          echo "ASSET=$ASSET" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: harmus-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+
+  build-other:
     name: build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: linux-x64
-            tui: true
-          - os: ubuntu-24.04-arm
-            target: linux-arm64
-            tui: true
           - os: macos-latest
             target: macos-arm64
             tui: true
@@ -33,7 +114,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
 
       - name: Build harmus-core
         shell: bash
@@ -67,6 +148,15 @@ jobs:
             cp "crates/target/release/harmus-tui${EXE}" "$PKG/"
           fi
           cp README.md LICENSE CHANGELOG.md "$PKG/"
+          mkdir -p "$PKG/licenses/opentui"
+          for notice in crates/opentui-native/lib/LICENSE* \
+            crates/opentui-native/lib/PATENTS-* \
+            crates/opentui-native/lib/AUTHORS-* \
+            crates/opentui-native/lib/FFMPEG-SOURCE.md; do
+            if [ -f "$notice" ]; then
+              cp "$notice" "$PKG/licenses/opentui/"
+            fi
+          done
           ASSET="harmus-${VERSION}-${{ matrix.target }}.tar.gz"
           tar -czf "dist/$ASSET" -C "$PKG" .
           if command -v sha256sum >/dev/null 2>&1; then
@@ -85,9 +175,58 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
 
+  # Run the packaged Linux archives on glibc 2.39 — the version in GitHub
+  # Codespaces and Ubuntu 24.04 — before anything is published.
+  verify-linux:
+    name: verify ${{ matrix.target }} on glibc 2.39
+    needs: build-linux
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: harmus-${{ matrix.target }}
+          path: dist
+
+      - name: Verify archive on glibc 2.39
+        shell: bash
+        run: |
+          set -eu
+          glibc="$(ldd --version | head -n 1)"
+          echo "$glibc"
+          case "$glibc" in
+            *" 2.39"*) ;;
+            *) echo "expected glibc 2.39, got: $glibc" >&2; exit 1 ;;
+          esac
+          ( cd dist && sha256sum -c ./*.sha256 )
+          mkdir -p unpacked
+          tar -xzf dist/*.tar.gz -C unpacked
+          ./unpacked/harmus-core --version
+          ./unpacked/harmus-core tools >/dev/null
+          ./unpacked/harmus-tui --help
+          # Launch the real TUI under a PTY with the offline mock provider,
+          # then send Escape to quit. A loader failure leaves GLIBC_ in the log.
+          ( sleep 5; printf '\033'; sleep 2 ) | \
+            timeout 30 script -qec "stty rows 24 cols 100; ./unpacked/harmus-tui --model mock/echo" /dev/null \
+            > tui.log 2>&1
+          if grep -q 'GLIBC_' tui.log; then
+            cat tui.log
+            exit 1
+          fi
+          grep -aq 'Ask Harmus' tui.log
+          echo "TUI started and exited cleanly"
+
   release:
     name: publish release
-    needs: build
+    needs: [build-linux, build-other, verify-linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
