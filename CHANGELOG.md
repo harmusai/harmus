@@ -8,6 +8,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The release workflow marks the container workspace as a git safe directory,
+  so timestamp lookups no longer fail on the ARM64 Linux build, and it reads
+  `ldd --version` without `head` to avoid a SIGPIPE failure under `pipefail`.
+  Workflow dispatches from branches now take the package version from
+  `Cargo.toml` instead of using the branch name in the asset path
 - Linux release binaries are built inside Ubuntu 20.04 with a pinned Rust
   toolchain, so `harmus-core` and `harmus-tui` need glibc 2.31 instead of the
   newer glibc of `ubuntu-latest`. This removes the `GLIBC_2.43 not found`
