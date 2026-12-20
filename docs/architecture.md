@@ -131,7 +131,17 @@ which downloads the per-platform build from OpenTUI's GitHub release into
 `crates/opentui-native/lib` and exports `OPENTUI_LIB_DIR` for cargo.
 Linking is static by default, so the resulting binary is self-contained.
 The native library includes FFmpeg under LGPL-2.1-or-later — see the
-license files shipped inside the downloaded archive.
+license files shipped inside the downloaded archive; release archives
+include those notices under `licenses/opentui/`.
+
+Linux release binaries are linked inside Ubuntu 20.04 with a pinned Rust
+toolchain, which makes glibc 2.31 the compatibility baseline for both
+`harmus-core` and `harmus-tui` on x86_64 and ARM64. Building on
+`ubuntu-latest` would raise the minimum to that image's glibc and break
+hosts such as GitHub Codespaces (glibc 2.39). The release workflow rejects
+a binary whose GLIBC symbol versions exceed 2.31 or that gains an
+unexpected shared-library dependency, then executes the packaged archives
+on glibc 2.39.
 
 ## Sessions
 
