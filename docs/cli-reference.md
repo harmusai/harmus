@@ -180,7 +180,7 @@ Inside the TUI:
 
 | Key / command | Action |
 | --- | --- |
-| `Esc` / `Ctrl+C` | cancels a running turn; quits when idle. A second Esc quits immediately while cancelling |
+| `Esc` / `Ctrl+C` | cancels a running turn; quits when idle. A second Esc quits immediately once cancellation starts |
 | `Enter` / `Shift+Enter` | send / insert a newline |
 | `Ctrl+P` / `Ctrl+N` | previous / next input history entry |
 | `Ctrl+O` | expand or collapse tool output |
@@ -197,7 +197,8 @@ Inside the TUI:
 | `/diff [path]` | show the current diff with added/removed coloring |
 | `/review` | run a read-only review and show findings |
 | `/checkpoint [restore]` | inspect checkpoints or restore agent changes |
-| `/clear` | clear the transcript view |
+| `/find <text>` | search user and assistant messages; `/find next` and `/find prev` step through matches, and `/find clear` ends the search. Quote the query to search for a reserved word |
+| `/clear` | clear the transcript view; cancels a running turn first |
 
 The TUI stays interactive while a turn runs. The status line reports the
 current state (planning, generating, running a tool, waiting for approval,

@@ -6,20 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `/find <text>` searches user and assistant messages, shows surrounding
+  context, and steps through matches with `/find next`, `/find prev`, and
+  `/find clear`. Quote the query to search for a reserved word
+- Fenced code is highlighted by language: Rust, Python, JavaScript/TypeScript,
+  shell, JSON, TOML, YAML, SQL, C-like languages, Ruby, Lua, CSS, and diff.
+  Block comments carry across lines, and unknown languages render as plain code
+
 ### Changed
 
 - Counts read `1 turn`, `2 turns` instead of `1 turn(s)` in the TUI, `ask`,
   `plugins`, completion reports, and subagent summaries
 - Tool calls report their duration for tools other than `bash`
+- Short transcripts are bottom-aligned above the prompt, with the banner kept
+  visible, instead of leaving a gap above the prompt
+- Strings, keywords, numbers, and comments use distinct colors in code blocks
+- A non-zero shell exit shows `✗` and keeps the exit status and final output
+  lines visible in the collapsed view
+- Collapsed failed tool output keeps its final lines, and long diff lines wrap
+  with a hanging indent instead of being cut off
 
 ### Fixed
 
+- `/clear` during a running turn cancels the turn, denies a pending approval,
+  discards late events, and keeps the cleared view while preserving the session
+  and any queued prompt. Slash commands now work while an approval is pending
 - `/clear` keeps the banner and pins the prompt to the bottom of the screen
   instead of leaving the footer floating under the cleared transcript
 - A transcript replay fills the visible rows, so the footer stays at the bottom
   on short conversations after a resize, Ctrl+L, or `/clear`
 - A prompt typed while an approval is pending is queued without panicking when
   the turn finishes
+- A second Esc quits promptly after a cancellation, and held-key repeats no
+  longer count as extra Esc presses
 - Provider failures render as one `✗` block with indented recovery text instead
   of a stray empty `✗` line
 - Tool entries no longer repeat the tool name in the label (`bash bash — ...`)

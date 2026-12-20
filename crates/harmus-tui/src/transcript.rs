@@ -32,6 +32,36 @@ pub enum EntryKind {
     Verification {
         ok: bool,
     },
+    Search {
+        match_line: usize,
+    },
+}
+
+/// One matching line in the conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchHit {
+    pub entry: usize,
+    pub role: &'static str,
+    /// One-based line number inside the entry.
+    pub line: usize,
+    pub before: Option<String>,
+    pub text: String,
+    pub after: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    pub truncated: bool,
+}
+
+/// A completed shell command whose exit status is not zero.
+fn failed_exit(output: &str) -> bool {
+    output
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("(exit "))
+        .is_some_and(|line| !line.starts_with("(exit 0,"))
 }
 
 #[derive(Clone)]
@@ -105,7 +135,8 @@ impl Entry {
                 lines
             }
             EntryKind::Tool { name, error, done } => {
-                let (mark, color) = match (*error, *done) {
+                let failed = *error || (name == "bash" && failed_exit(&self.text));
+                let (mark, color) = match (failed, *done) {
                     (true, _) => ("✗ ", StyleKey::Error),
                     (false, true) => ("● ", StyleKey::Accent),
                     (false, false) => ("◌ ", StyleKey::Accent),
@@ -115,16 +146,24 @@ impl Entry {
                 header.push_span(format!("  {}", self.label), StyleKey::Muted);
                 let mut lines = vec![header];
                 if !self.text.trim().is_empty() {
-                    let color = if *error {
-                        StyleKey::Error
-                    } else {
-                        StyleKey::Muted
-                    };
-                    for line in
-                        tool_output_lines(&self.text, self.expanded || expand_all, COLLAPSED_LINES)
-                    {
+                    for line in tool_output_lines(
+                        &self.text,
+                        self.expanded || expand_all,
+                        COLLAPSED_LINES,
+                        failed,
+                    ) {
+                        let style = if *error
+                            || (name == "bash"
+                                && (line.starts_with("[harmus]")
+                                    || (line.starts_with("(exit ")
+                                        && !line.starts_with("(exit 0,"))))
+                        {
+                            StyleKey::Error
+                        } else {
+                            StyleKey::Muted
+                        };
                         let mut row = StyledLine::plain("  ", StyleKey::Muted);
-                        row.push_span(line, color);
+                        row.push_span(line, style);
                         lines.push(row);
                     }
                 } else if !done {
@@ -209,6 +248,24 @@ impl Entry {
                     .lines()
                     .map(|line| StyledLine::plain(mark, style).with_suffix(line, style))
                     .collect()
+            }
+            EntryKind::Search { match_line } => {
+                let mut lines = vec![StyledLine::plain("  ", StyleKey::Muted)
+                    .with_suffix(self.label.clone(), StyleKey::Accent)];
+                for (index, line) in self.text.lines().enumerate() {
+                    if index == *match_line {
+                        lines.push(
+                            StyledLine::plain("  › ", StyleKey::Accent)
+                                .with_suffix(line, StyleKey::Text),
+                        );
+                    } else {
+                        lines.push(
+                            StyledLine::plain("    ", StyleKey::Muted)
+                                .with_suffix(line, StyleKey::Muted),
+                        );
+                    }
+                }
+                lines
             }
         }
     }
@@ -403,6 +460,45 @@ impl Transcript {
         self.push(Entry::tool(name, "", output, error, true));
     }
 
+    /// Finds matching user and assistant lines, with one line of context.
+    pub fn search(&self, query: &str) -> SearchResults {
+        const MAX_HITS: usize = 200;
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return SearchResults::default();
+        }
+        let mut results = SearchResults::default();
+        for (entry, item) in self.entries.iter().enumerate() {
+            let role = match item.kind {
+                EntryKind::User => "you",
+                EntryKind::Assistant => "assistant",
+                _ => continue,
+            };
+            let lines: Vec<&str> = item.text.lines().collect();
+            for (index, line) in lines.iter().enumerate() {
+                if !line.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                if results.hits.len() == MAX_HITS {
+                    results.truncated = true;
+                    return results;
+                }
+                results.hits.push(SearchHit {
+                    entry,
+                    role,
+                    line: index + 1,
+                    before: index
+                        .checked_sub(1)
+                        .and_then(|before| lines.get(before))
+                        .map(|line| (*line).to_string()),
+                    text: (*line).to_string(),
+                    after: lines.get(index + 1).map(|line| (*line).to_string()),
+                });
+            }
+        }
+        results
+    }
+
     /// Returns the rows that became final since the last call, oldest first.
     pub fn flush(&mut self, width: usize) -> Vec<StyledLine> {
         let mut rows = Vec::new();
@@ -457,13 +553,8 @@ impl Transcript {
                 }
                 _ => {
                     let lines = self.entries[index].lines(expand_all);
-                    let wrap = !matches!(kind, EntryKind::Diff);
                     for line in lines {
-                        if wrap {
-                            rows.extend(wrap_line(line, width));
-                        } else {
-                            rows.push(line);
-                        }
+                        rows.extend(wrap_line(line, width));
                     }
                     self.committed += 1;
                 }
@@ -481,6 +572,21 @@ impl Transcript {
             entry.first = true;
         }
         self.flush(width)
+    }
+
+    /// Replays into a screen with `visible` rows. A short transcript is
+    /// bottom-aligned above the footer.
+    pub fn replay_padded(&mut self, width: usize, visible: usize) -> Vec<StyledLine> {
+        let mut rows = self.replay(width);
+        if visible <= rows.len() {
+            return rows;
+        }
+        let padding = visible - rows.len();
+        let mut padded: Vec<StyledLine> = std::iter::repeat_with(StyledLine::default)
+            .take(padding)
+            .collect();
+        padded.append(&mut rows);
+        padded
     }
 }
 
@@ -655,5 +761,118 @@ mod tests {
         }
         assert_eq!(transcript.len(), MAX_ENTRIES);
         assert!(!transcript.flush(80).is_empty());
+    }
+
+    #[test]
+    fn short_replays_are_bottom_aligned() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+        transcript.mark_header();
+        transcript.push(Entry::new(EntryKind::User, "", "hi"));
+        let rows = flat(&transcript.replay_padded(40, 10));
+        assert_eq!(rows.len(), 10);
+        assert_eq!(rows[7], "  banner");
+        assert_eq!(rows[8], "");
+        assert_eq!(rows[9], "› hi");
+    }
+
+    #[test]
+    fn long_replays_are_not_padded() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+        transcript.mark_header();
+        transcript.push(Entry::new(EntryKind::User, "", "hi"));
+        let rows = flat(&transcript.replay_padded(40, 1));
+        assert_eq!(rows, vec!["  banner", "", "› hi"]);
+    }
+
+    #[test]
+    fn replays_without_a_header_are_bottom_aligned() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::User, "", "hi"));
+        let rows = flat(&transcript.replay_padded(40, 5));
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[3], "");
+        assert_eq!(rows[4], "› hi");
+    }
+
+    #[test]
+    fn search_matches_user_and_assistant_lines_with_context() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::User, "", "alpha\nbeta line"));
+        transcript.push(Entry::new(EntryKind::Assistant, "", "Gamma BETA\nlast"));
+        transcript.push(Entry::tool("bash", "echo beta", "beta", false, true));
+
+        let results = transcript.search("beta");
+        assert_eq!(results.hits.len(), 2);
+        assert_eq!(results.hits[0].role, "you");
+        assert_eq!(results.hits[0].line, 2);
+        assert_eq!(results.hits[0].before.as_deref(), Some("alpha"));
+        assert_eq!(results.hits[0].text, "beta line");
+        assert_eq!(results.hits[1].role, "assistant");
+        assert_eq!(results.hits[1].line, 1);
+        assert_eq!(results.hits[1].after.as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn search_handles_empty_and_missing_queries() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(EntryKind::User, "", "hello"));
+        assert!(transcript.search("").hits.is_empty());
+        assert!(transcript.search("missing").hits.is_empty());
+    }
+
+    #[test]
+    fn search_entry_marks_the_matching_line() {
+        let entry = Entry::new(
+            EntryKind::Search { match_line: 1 },
+            "find \"x\" · 1 of 1 · you line 2",
+            "before\nmatch\nafter",
+        );
+        let rows = flat(&entry.lines(false));
+        assert_eq!(rows[0], "  find \"x\" · 1 of 1 · you line 2");
+        assert_eq!(rows[1], "    before");
+        assert_eq!(rows[2], "  › match");
+        assert_eq!(rows[3], "    after");
+    }
+
+    #[test]
+    fn long_diff_lines_wrap_with_a_hanging_indent() {
+        let mut transcript = Transcript::new();
+        transcript.push(Entry::new(
+            EntryKind::Diff,
+            "",
+            format!("+{}", "x".repeat(80)),
+        ));
+        let rows = flat(&transcript.flush(30));
+        assert!(rows.len() > 1);
+        assert!(rows[1].starts_with(' '), "{:?}", rows[1]);
+    }
+
+    #[test]
+    fn nonzero_exit_is_marked_as_a_failure() {
+        let entry = Entry::tool("bash", "echo boom", "boom\n(exit 1, 2ms)", false, true);
+        let lines = entry.lines(false);
+        assert!(lines[0].text().starts_with("✗ bash"), "{:?}", lines[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.spans.iter().any(|span| {
+                    span.text.contains("(exit 1,") && span.style == StyleKey::Error
+                })),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn only_bash_exit_status_marks_a_failure() {
+        let entry = Entry::tool("read", "notes.txt", "(exit 1, not a status)", false, true);
+        assert!(entry.lines(false)[0].text().starts_with("● read"));
+    }
+
+    #[test]
+    fn successful_bash_exit_is_not_a_failure() {
+        let entry = Entry::tool("bash", "echo ok", "ok\n(exit 0, 2ms)", false, true);
+        assert!(entry.lines(false)[0].text().starts_with("● bash"));
     }
 }

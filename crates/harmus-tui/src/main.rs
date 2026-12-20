@@ -22,6 +22,7 @@ use harmus_core::security::ApprovalRequest;
 use harmus_core::session::{self, Session};
 use harmus_core::system::build_system_prompt;
 use harmus_core::verify::VerificationReport;
+use opentui::input::KeyEventKind;
 use opentui::native::MouseTracking;
 use opentui::prelude::*;
 use opentui::split::{Scrollback, SnapshotOptions, SplitFooter};
@@ -33,7 +34,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use transcript::{Entry, EntryKind, Transcript};
+use transcript::{Entry, EntryKind, SearchHit, Transcript};
 
 const FOOTER_HEIGHT: u16 = 7;
 /// How often the pump drains worker messages while something is happening.
@@ -78,6 +79,17 @@ struct Ui {
     pending: Rc<Cell<usize>>,
     pending_until: Rc<Cell<Option<Instant>>>,
     cancel_at: Rc<Cell<Option<Instant>>>,
+    /// A cleared turn still finishing: its events must not repopulate the view.
+    discard: Rc<Cell<bool>>,
+    search: Rc<RefCell<Option<SearchState>>>,
+}
+
+#[derive(Clone)]
+struct SearchState {
+    query: String,
+    hits: Vec<SearchHit>,
+    index: usize,
+    truncated: bool,
 }
 
 impl Ui {
@@ -99,6 +111,8 @@ impl Ui {
             pending: Rc::new(Cell::new(0)),
             pending_until: Rc::new(Cell::new(None)),
             cancel_at: Rc::new(Cell::new(None)),
+            discard: Rc::new(Cell::new(false)),
+            search: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -133,6 +147,31 @@ impl Ui {
     fn defer_replay(&self, at: Instant) {
         self.replay_at.set(Some(at));
         self.dirty.set(true);
+    }
+
+    /// Clears the view. A running turn is cancelled by the caller; its late
+    /// events are dropped until its completion arrives.
+    fn begin_clear(&self) -> bool {
+        let running = self.running.get();
+        if running {
+            self.discard.set(true);
+        }
+        self.transcript.borrow_mut().clear();
+        *self.search.borrow_mut() = None;
+        self.dirty.set(true);
+        running
+    }
+
+    fn accepts_events(&self) -> bool {
+        !self.discard.get()
+    }
+
+    /// Ends a cancelled turn whose events were discarded.
+    fn finish_discard(&self) {
+        self.discard.set(false);
+        self.running.set(false);
+        self.set_activity(None);
+        self.transcript.borrow_mut().finalize_stream();
     }
 
     fn begin_background(&self) {
@@ -440,6 +479,11 @@ fn main() -> opentui::Result<()> {
                     st.ui.set_activity(None);
                     refresh_detail(&st);
                     schedule(cx.app(), &st);
+                    return;
+                } else if line.starts_with('/') {
+                    // Commands stay available during approval; /clear can
+                    // cancel the turn and the rest leave the request pending.
+                    *st.ui.approval.borrow_mut() = Some((request, reply));
                 } else {
                     // Keep the approval pending and treat this as the next
                     // prompt, not as a silent denial.
@@ -448,8 +492,8 @@ fn main() -> opentui::Result<()> {
                     st.prompt.set_text("");
                     refresh_detail(&st);
                     schedule(cx.app(), &st);
+                    return;
                 }
-                return;
             }
             if line.starts_with('/') {
                 st.prompt.set_text("");
@@ -480,6 +524,10 @@ fn main() -> opentui::Result<()> {
         let st = state.clone();
         app.on_key_capture(move |cx, key| {
             if key.matches("escape") || key.matches("ctrl+c") {
+                if key.kind == KeyEventKind::Repeat {
+                    cx.stop_propagation();
+                    return;
+                }
                 let now = Instant::now();
                 let may_clear_draft = key.matches("escape");
                 if st.ui.running.get() {
@@ -577,6 +625,8 @@ fn main() -> opentui::Result<()> {
 
 fn start_turn(app: &App, st: &AppState, text: String) {
     st.session.borrow().cancel.store(false, Ordering::Relaxed);
+    st.ui.discard.set(false);
+    *st.ui.search.borrow_mut() = None;
     st.ui.push(Entry::new(EntryKind::User, "", text.clone()));
     st.ui.running.set(true);
     st.ui.set_activity(None);
@@ -612,9 +662,17 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     while let Ok(message) = st.rx.borrow().try_recv() {
         changed = true;
         match message {
-            UiMsg::Event(event) => apply_event(st, event),
+            UiMsg::Event(event) => {
+                if st.ui.accepts_events() {
+                    apply_event(st, event);
+                }
+            }
             UiMsg::Done(result) => completed = handle_done(st, *result),
             UiMsg::PlanDone(result) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 match result {
@@ -623,6 +681,10 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 }
             }
             UiMsg::Verification(report) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.push(Entry::new(
@@ -632,6 +694,10 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 ));
             }
             UiMsg::Review(Ok(report)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.push(Entry::new(
@@ -641,11 +707,19 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 ));
             }
             UiMsg::Review(Err(e)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.error(format!("review failed: {e}"));
             }
             UiMsg::Compacted(Ok(Some(outcome))) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.notice(format!(
@@ -654,16 +728,28 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 ));
             }
             UiMsg::Compacted(Ok(None)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.info("nothing to compact");
             }
             UiMsg::Compacted(Err(e)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.error(format!("compaction failed: {e}"));
             }
             UiMsg::Approval(request, reply) => {
+                if !st.ui.accepts_events() {
+                    let _ = reply.send(false);
+                    continue;
+                }
                 // The model's turn ended at the tool call, so the approval
                 // notice can end the message instead of waiting behind it.
                 st.ui.transcript.borrow_mut().finalize_stream();
@@ -742,6 +828,17 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
 }
 
 fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, String>) -> bool {
+    if st.ui.discard.get() {
+        st.ui.finish_discard();
+        if let Some(text) = st.ui.queued.borrow_mut().take() {
+            if st.prompt.text().trim().is_empty() {
+                st.prompt.set_text(&text);
+            }
+        }
+        refresh_detail(st);
+        st.ui.dirty.set(true);
+        return false;
+    }
     st.ui.running.set(false);
     st.ui.set_activity(None);
     st.ui.transcript.borrow_mut().finalize_stream();
@@ -783,7 +880,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
         }
         Err(error) => {
             if error == "cancelled" {
-                st.ui.cancel_at.set(Some(Instant::now()));
+                st.ui.cancel_at.set(None);
                 st.ui.notice("cancelled");
             } else {
                 st.ui.error(error);
@@ -809,6 +906,7 @@ fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>
     match result {
         Ok(resumed) => {
             *st.session.borrow_mut() = resumed.clone();
+            *st.ui.search.borrow_mut() = None;
             let entries = transcript_entries(&resumed);
             st.ui.transcript.borrow_mut().load(entries);
             st.ui.info(format!(
@@ -913,6 +1011,7 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 "/review — review current changes without modifying files",
                 "/checkpoint [restore] — list or restore agent-generated changes",
                 "/expand — toggle collapsed tool output (Ctrl+O)",
+                "/find <text> — search the conversation · /find next · /find prev",
                 "/clear — clear the transcript view",
                 "/quit — leave (Esc also works)",
                 "keys: Enter send · Ctrl+J or Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand",
@@ -1097,10 +1196,63 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             });
             schedule(cx.app(), st);
         }
+        "/find" => {
+            let raw = rest.trim();
+            let (query, literal) = match raw
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+            {
+                Some(text) => (text, true),
+                None => (raw, false),
+            };
+            if query.is_empty() {
+                let search = st.ui.search.borrow();
+                match search.as_ref() {
+                    Some(search) => st.ui.info(format!(
+                        "find \"{}\" · {} of {} · /find next · /find prev · /find clear",
+                        search.query,
+                        search.index + 1,
+                        search.hits.len()
+                    )),
+                    None => st.ui.error("usage: /find <text>"),
+                }
+            } else if !literal && query == "clear" {
+                if st.ui.search.borrow().is_some() {
+                    *st.ui.search.borrow_mut() = None;
+                    st.ui.notice("search cleared");
+                } else {
+                    st.ui.error("no active search — /find <text>");
+                }
+            } else if !literal && (query == "next" || query == "prev") {
+                if st.ui.search.borrow().is_some() {
+                    search_step(st, query == "next");
+                } else {
+                    st.ui.error("no active search — /find <text>");
+                }
+            } else {
+                start_search(st, query);
+            }
+            refresh_detail(st);
+            schedule(cx.app(), st);
+        }
         "/clear" => {
-            st.ui.transcript.borrow_mut().clear();
+            let queued = st.ui.queued.borrow_mut().take();
+            if st.ui.running.get() {
+                if let Some((_, reply)) = st.ui.approval.borrow_mut().take() {
+                    let _ = reply.send(false);
+                }
+                st.session.borrow().cancel.store(true, Ordering::Relaxed);
+                st.ui.set_activity(Some("cancelling".into()));
+            }
+            st.ui.begin_clear();
+            if let Some(text) = queued {
+                if st.prompt.text().trim().is_empty() {
+                    st.prompt.set_text(&text);
+                }
+            }
             st.ui.request_replay();
             cx.app().focus(&st.prompt);
+            refresh_detail(st);
             schedule(cx.app(), st);
         }
         other => st.ui.error(format!("unknown command {other}")),
@@ -1134,6 +1286,94 @@ fn apply_layout(st: &AppState) {
 /// Keeps the footer hint in step with the turn, the approval prompt, and the
 /// draft. A hint that names a key the current state ignores is worse than no
 /// hint at all.
+fn start_search(st: &AppState, query: &str) {
+    let results = st.ui.transcript.borrow().search(query);
+    if results.hits.is_empty() {
+        *st.ui.search.borrow_mut() = None;
+        st.ui.notice(format!("no matches for \"{query}\""));
+        return;
+    }
+    *st.ui.search.borrow_mut() = Some(SearchState {
+        query: query.to_string(),
+        hits: results.hits,
+        index: 0,
+        truncated: results.truncated,
+    });
+    show_search_hit(st);
+}
+
+fn search_step(st: &AppState, forward: bool) {
+    let Some(mut search) = st.ui.search.borrow_mut().take() else {
+        st.ui.error("no active search — /find <text>");
+        return;
+    };
+    let count = search.hits.len();
+    search.index = if forward {
+        (search.index + 1) % count
+    } else {
+        (search.index + count - 1) % count
+    };
+    *st.ui.search.borrow_mut() = Some(search);
+    show_search_hit(st);
+}
+
+fn show_search_hit(st: &AppState) {
+    let (label, text, match_line) = {
+        let search = st.ui.search.borrow();
+        let Some(search) = search.as_ref() else {
+            return;
+        };
+        let Some(hit) = search.hits.get(search.index) else {
+            return;
+        };
+        let more = if search.truncated { "+" } else { "" };
+        let label = format!(
+            "find \"{}\" · {} of {}{} · {} line {}",
+            search.query,
+            search.index + 1,
+            search.hits.len(),
+            more,
+            hit.role,
+            hit.line
+        );
+        let mut lines = Vec::new();
+        if let Some(before) = &hit.before {
+            lines.push(before.clone());
+        }
+        let match_line = lines.len();
+        lines.push(hit.text.clone());
+        if let Some(after) = &hit.after {
+            lines.push(after.clone());
+        }
+        (label, lines.join("\n"), match_line)
+    };
+    st.ui
+        .push(Entry::new(EntryKind::Search { match_line }, label, text));
+}
+
+fn search_detail(st: &AppState, width: u16) -> Option<String> {
+    let search = st.ui.search.borrow();
+    let search = search.as_ref()?;
+    let hit = search.hits.get(search.index)?;
+    if st.ui.running.get() {
+        let room = width.saturating_sub(30) as usize;
+        Some(format!(
+            " find \"{}\" · {}/{} · {}",
+            search.query,
+            search.index + 1,
+            search.hits.len(),
+            truncate_chars(&one_line(&hit.text), room.max(8))
+        ))
+    } else {
+        Some(format!(
+            " find \"{}\" · {}/{} · /find next · /find prev · /find clear",
+            search.query,
+            search.index + 1,
+            search.hits.len()
+        ))
+    }
+}
+
 fn refresh_detail(st: &AppState) {
     let width = st.footer.terminal_size().0;
     let approval = st.ui.approval.borrow().clone();
@@ -1164,6 +1404,8 @@ fn refresh_detail(st: &AppState) {
                     truncate_chars(&one_line(&text), width.saturating_sub(24) as usize)
                 )
             }
+        } else if let Some(text) = search_detail(st, width) {
+            text
         } else if width < 34 {
             " Esc cancels".to_string()
         } else if width < 56 {
@@ -1179,6 +1421,8 @@ fn refresh_detail(st: &AppState) {
         } else {
             DRAFT_DETAIL.to_string()
         }
+    } else if let Some(text) = search_detail(st, width) {
+        text
     } else if width < 34 {
         IDLE_DETAIL_TINY.to_string()
     } else if width < 56 {
@@ -1198,21 +1442,25 @@ fn content_width(st: &AppState) -> usize {
     st.footer.terminal_size().0.saturating_sub(2).max(16) as usize
 }
 
-fn replay(st: &AppState) -> opentui::Result<()> {
-    // Best effort: before the terminal is writable there is nothing to clear.
-    let _ = st.footer.reset_for_replay(true);
-    let visible = if st.footer.is_split() {
+fn visible_rows(st: &AppState) -> usize {
+    if st.footer.is_split() {
         st.footer
             .terminal_size()
             .1
             .saturating_sub(st.footer.footer_height()) as usize
     } else {
         0
-    };
-    let rows = render::pad_rows(
-        st.ui.transcript.borrow_mut().replay(content_width(st)),
-        visible,
-    );
+    }
+}
+
+fn replay(st: &AppState) -> opentui::Result<()> {
+    // Best effort: before the terminal is writable there is nothing to clear.
+    let _ = st.footer.reset_for_replay(true);
+    let rows = st
+        .ui
+        .transcript
+        .borrow_mut()
+        .replay_padded(content_width(st), visible_rows(st));
     if rows.is_empty() {
         // The reset cleared the screen. A zero-row snapshot asks the footer to
         // paint again; without it an empty transcript would stay blank.
@@ -1292,7 +1540,8 @@ fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
         StyleKey::Accent => (theme.accent, false, false),
         StyleKey::Success => (theme.success, false, false),
         StyleKey::Error => (theme.error, false, false),
-        StyleKey::Code => (theme.warning, false, false),
+        StyleKey::String => (theme.warning, false, false),
+        StyleKey::Code => (theme.focus, false, false),
         StyleKey::CodeBlock => (theme.foreground, false, false),
         StyleKey::Bold => (theme.foreground, true, false),
         StyleKey::Italic => (theme.foreground, false, true),
@@ -1758,5 +2007,47 @@ fn truncate_chars(s: &str, max: usize) -> String {
 fn check(cx: &mut Cx<'_>, result: opentui::Result<()>) {
     if let Err(error) = result {
         cx.fail(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded_ui() -> Ui {
+        let ui = Ui::new();
+        {
+            let mut transcript = ui.transcript.borrow_mut();
+            transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+            transcript.mark_header();
+            transcript.push(Entry::new(EntryKind::User, "", "hello"));
+        }
+        ui
+    }
+
+    #[test]
+    fn clear_during_a_turn_discards_late_events() {
+        let ui = seeded_ui();
+        ui.running.set(true);
+
+        assert!(ui.begin_clear());
+        assert!(ui.discard.get());
+        assert!(!ui.accepts_events());
+        assert_eq!(ui.transcript.borrow().len(), 1, "only the banner survives");
+
+        ui.finish_discard();
+        assert!(!ui.discard.get());
+        assert!(!ui.running.get());
+        assert!(ui.accepts_events());
+    }
+
+    #[test]
+    fn clear_while_idle_keeps_live_events() {
+        let ui = seeded_ui();
+
+        assert!(!ui.begin_clear());
+        assert!(!ui.discard.get());
+        assert!(ui.accepts_events());
+        assert_eq!(ui.transcript.borrow().len(), 1);
     }
 }
