@@ -31,7 +31,7 @@
  * ```
  */
 
-export const SDK_VERSION = "0.2.0";
+export const SDK_VERSION = "0.3.0";
 export const HARMUS_PRODUCT = "Harmus";
 export const HARMUS_VENDOR = "Harmus";
 
@@ -120,6 +120,7 @@ export type CoreEvent =
 	| { type: "plan"; plan: unknown }
 	| { type: "compaction"; removed: number; kept: number; beforeTokens: number; afterTokens: number }
 	| { type: "verification"; ok: boolean; skipped: boolean; summary: string }
+	| { type: "subagent"; role: string; status: string; summary: string }
 	| { type: "notice"; text: string };
 
 /** Context given to plugin lifecycle hooks. */

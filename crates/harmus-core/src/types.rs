@@ -169,6 +169,31 @@ pub enum ProviderKind {
     Local,
 }
 
+/// What a provider/model can do. Providers report what they actually
+/// implement; callers must not assume every model supports everything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCapabilities {
+    pub tools: bool,
+    pub streaming: bool,
+    pub structured_output: bool,
+    pub vision: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
+}
+
+impl Default for ModelCapabilities {
+    fn default() -> Self {
+        ModelCapabilities {
+            tools: true,
+            streaming: true,
+            structured_output: false,
+            vision: false,
+            context: None,
+        }
+    }
+}
+
 /// A model a provider offers.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {

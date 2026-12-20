@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 #[serde(rename_all = "camelCase")]
 pub struct FileChange {
     pub path: String,
-    /// `created`, `modified`, or `deleted`.
+    /// `created`, `modified`, `updated`, or `deleted`.
     pub action: String,
     pub tool: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +40,24 @@ pub struct FileChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_bytes: Option<u64>,
     pub at: String,
+    /// Task workspace this change belongs to, when one is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+/// A task workspace: a named unit of work that groups changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecord {
+    pub id: String,
+    pub title: String,
+    /// `active`, `completed`, `failed`, or `abandoned`.
+    pub status: String,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
 }
 
 /// A live session.
@@ -77,6 +95,14 @@ pub struct Session {
     read_files: Mutex<HashSet<String>>,
     /// Files with uncommitted git changes when the session started.
     pre_dirty: Mutex<HashSet<String>>,
+    /// Task workspaces recorded in this session.
+    pub tasks: Mutex<Vec<TaskRecord>>,
+    /// The active task id, when one is open.
+    current_task: Mutex<Option<String>>,
+    /// Last checkpoint write error, surfaced in reports instead of hidden.
+    checkpoint_error: Mutex<Option<String>>,
+    /// Whether file snapshots are recorded (from `checkpoints` config).
+    checkpoints: AtomicBool,
     pub created_at: String,
 }
 
@@ -135,6 +161,10 @@ impl Session {
             task_summary: Mutex::new(None),
             read_files: Mutex::new(HashSet::new()),
             pre_dirty: Mutex::new(HashSet::new()),
+            tasks: Mutex::new(Vec::new()),
+            current_task: Mutex::new(None),
+            checkpoint_error: Mutex::new(None),
+            checkpoints: AtomicBool::new(true),
             created_at,
         }
     }
@@ -179,6 +209,17 @@ impl Session {
             task_summary: Mutex::new(transcript.task_summary.clone()),
             read_files: Mutex::new(HashSet::new()),
             pre_dirty: Mutex::new(HashSet::new()),
+            tasks: Mutex::new(transcript.tasks.clone()),
+            current_task: Mutex::new(
+                transcript
+                    .tasks
+                    .iter()
+                    .rev()
+                    .find(|t| t.status == "active")
+                    .map(|t| t.id.clone()),
+            ),
+            checkpoint_error: Mutex::new(None),
+            checkpoints: AtomicBool::new(true),
             created_at: transcript.created_at.clone(),
         };
         session.append_record(&serde_json::json!({
@@ -287,7 +328,8 @@ impl Session {
         self.task_summary.lock().unwrap().clone()
     }
 
-    /// Record a file modification.
+    /// Record a file modification. The original content is copied into the
+    /// checkpoint store before the change is written to the transcript.
     pub fn record_change(
         &self,
         path: &Path,
@@ -296,18 +338,135 @@ impl Session {
         before: Option<&str>,
         after: Option<&str>,
     ) {
+        let task_id = self.current_task_id();
         let change = FileChange {
             path: path.to_string_lossy().to_string(),
             action: action.to_string(),
             tool: tool.to_string(),
-            before_hash: before.map(hash_text),
-            after_hash: after.map(hash_text),
+            before_hash: before.map(crate::util::content_hash),
+            after_hash: after.map(crate::util::content_hash),
             before_bytes: before.map(|b| b.len() as u64),
             after_bytes: after.map(|b| b.len() as u64),
             at: crate::util::timestamp_iso(),
+            task_id: task_id.clone(),
         };
+        if !self.checkpoints.load(Ordering::Relaxed) {
+            self.append_record(&serde_json::json!({ "type": "change", "change": change }));
+            self.changes.lock().unwrap().push(change);
+            self.record_task_file(path);
+            return;
+        }
+        if let Err(e) = crate::checkpoint::record(
+            &self.root,
+            &self.id,
+            path,
+            action,
+            tool,
+            before,
+            after,
+            task_id.as_deref(),
+        ) {
+            *self.checkpoint_error.lock().unwrap() = Some(e.clone());
+            self.append_record(&serde_json::json!({
+                "type": "notice",
+                "text": format!("checkpoint unavailable: {e}"),
+                "at": crate::util::timestamp_iso(),
+            }));
+        }
         self.append_record(&serde_json::json!({ "type": "change", "change": change }));
         self.changes.lock().unwrap().push(change);
+        self.record_task_file(path);
+    }
+
+    fn record_task_file(&self, path: &Path) {
+        let Some(task_id) = self.current_task_id() else {
+            return;
+        };
+        let path = path.to_string_lossy().to_string();
+        let mut tasks = self.tasks.lock().unwrap();
+        if let Some(task) = tasks.iter_mut().find(|t| t.id == task_id) {
+            if !task.files.contains(&path) {
+                task.files.push(path);
+            }
+        }
+    }
+
+    /// Enable or disable checkpoint snapshots for this session.
+    pub fn set_checkpoints(&self, on: bool) {
+        self.checkpoints.store(on, Ordering::Relaxed);
+    }
+
+    /// Begin a task workspace. Only one task is active at a time; starting a
+    /// new one leaves the previous task open unless it is ended explicitly.
+    pub fn begin_task(&self, title: &str) -> TaskRecord {
+        let title = title.trim();
+        let title = if title.is_empty() {
+            "untitled task"
+        } else {
+            title
+        };
+        let task = TaskRecord {
+            id: format!("{}-{}", crate::util::timestamp_compact(), short_id()),
+            title: title.to_string(),
+            status: "active".into(),
+            started_at: crate::util::timestamp_iso(),
+            ended_at: None,
+            files: Vec::new(),
+        };
+        self.append_record(&serde_json::json!({
+            "type": "task",
+            "task": task,
+            "at": crate::util::timestamp_iso(),
+        }));
+        *self.current_task.lock().unwrap() = Some(task.id.clone());
+        self.tasks.lock().unwrap().push(task.clone());
+        task
+    }
+
+    /// End the active task workspace.
+    pub fn end_task(&self, status: &str) -> Option<TaskRecord> {
+        let status = match status {
+            "completed" | "failed" | "abandoned" => status,
+            _ => "completed",
+        };
+        let current = self.current_task.lock().unwrap().clone();
+        let id = current?;
+        let mut tasks = self.tasks.lock().unwrap();
+        let task = tasks.iter_mut().find(|t| t.id == id)?;
+        task.status = status.to_string();
+        task.ended_at = Some(crate::util::timestamp_iso());
+        let updated = task.clone();
+        drop(tasks);
+        self.append_record(&serde_json::json!({
+            "type": "task",
+            "task": updated,
+            "at": crate::util::timestamp_iso(),
+        }));
+        *self.current_task.lock().unwrap() = None;
+        Some(updated)
+    }
+
+    pub fn task_list(&self) -> Vec<TaskRecord> {
+        self.tasks.lock().unwrap().clone()
+    }
+
+    pub fn current_task_id(&self) -> Option<String> {
+        self.current_task.lock().unwrap().clone()
+    }
+
+    pub fn current_task(&self) -> Option<TaskRecord> {
+        let id = self.current_task_id()?;
+        self.tasks
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+    }
+
+    /// The last checkpoint failure, if any. Reported instead of hidden.
+    pub fn checkpoint_error(&self) -> Option<String> {
+        self.checkpoint_error.lock().unwrap().clone()
     }
 
     pub fn changes(&self) -> Vec<FileChange> {
@@ -438,13 +597,6 @@ fn path_key(path: &Path) -> String {
     crate::util::absolute(path).to_string_lossy().to_string()
 }
 
-fn hash_text(text: &str) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
 /// A summarized session on disk.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -479,6 +631,7 @@ pub struct Transcript {
     pub usage: Usage,
     pub plan: Option<Plan>,
     pub task_summary: Option<String>,
+    pub tasks: Vec<TaskRecord>,
 }
 
 /// A compaction record.
@@ -545,6 +698,18 @@ pub fn load_transcript(path: &Path) -> Result<Transcript, String> {
                     .get("text")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+            }
+            Some("task") => {
+                if let Some(task) = value
+                    .get("task")
+                    .and_then(|v| serde_json::from_value::<TaskRecord>(v.clone()).ok())
+                {
+                    if let Some(existing) = transcript.tasks.iter_mut().find(|t| t.id == task.id) {
+                        *existing = task;
+                    } else {
+                        transcript.tasks.push(task);
+                    }
+                }
             }
             Some("compact") => {
                 if let (Some(summary), Some(from), Some(to)) = (
@@ -1036,6 +1201,68 @@ mod tests {
 
         s.set_pre_dirty(vec![file.clone()]);
         assert!(s.is_pre_dirty(&file));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn task_workspace_groups_changes_and_persists() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        let task = s.begin_task("refactor parser");
+        s.record_change(
+            Path::new("src/parser.rs"),
+            "modified",
+            "edit",
+            Some("old"),
+            Some("new"),
+        );
+        let changes = s.changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(s.task_list()[0].files, vec!["src/parser.rs".to_string()]);
+        assert!(s.current_task().is_some());
+        let ended = s.end_task("completed").unwrap();
+        assert_eq!(ended.status, "completed");
+        assert!(s.current_task().is_none());
+
+        let resumed = Session::resume(
+            &s.path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        assert_eq!(resumed.task_list().len(), 1);
+        assert_eq!(resumed.task_list()[0].title, "refactor parser");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn record_change_creates_a_restorable_checkpoint() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        let path = root.join("a.txt");
+        std::fs::write(&path, "before").unwrap();
+        s.record_change(&path, "modified", "edit", Some("before"), Some("after"));
+        std::fs::write(&path, "after").unwrap();
+        let report = crate::checkpoint::restore(&root, &s.id, false).unwrap();
+        assert_eq!(report.restored, vec!["a.txt".to_string()]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+        assert!(s.checkpoint_error().is_none());
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -23,6 +23,9 @@ harmus [command] [flags] [args]
 | `plugins` | `list`, `info <name>`, `enable/disable <name>`, `validate [name]`, `config <name> [json]`, `create <name>`, `run <cmd> -- [args]` |
 | `config` | show merged config; `get <key>`; `set <key> <value> [--global]` |
 | `verify` | run detected checks and tests; exits 1 on failure |
+| `review [--staged] [--focus text] [paths…]` | review changes without modifying files; exits 1 on high-severity findings |
+| `checkpoint [list\|restore] [--session id] [--force]` | inspect or restore agent-generated changes |
+| `map [--json]` | repository overview: languages, build, tests, entry points |
 | `doctor` | environment report + offline self-test |
 | `version`, `help` | the obvious |
 
@@ -49,7 +52,40 @@ harmus [command] [flags] [args]
 
 Verification is reported separately from model claims. A turn that changed
 files but failed its checks reports `verified: false`; a turn with no changes
-reports `verified: null`.
+reports `verified: null`. The final result also includes a `report` object
+with the goal, changed files, commands, verification, plan, and remaining
+issues. `harmus ask` exits 1 when that report is unsuccessful.
+
+## Review
+
+`harmus review` is read-only. It inspects the working-tree diff (or `--staged`),
+runs deterministic checks, then one model pass using the review-routed model.
+Findings include severity, file, location, category, reasoning, and a suggested
+fix. A provider failure is reported in `note` and never discards deterministic
+findings.
+
+```
+harmus review
+harmus review --staged
+harmus review src/agent.rs --focus "failure handling"
+harmus review --json
+```
+
+## Checkpoints and restoration
+
+Harmus snapshots a file before changing it. Checkpoints live in
+`.harmus/checkpoints/<session>/`.
+
+```
+harmus checkpoint                       # list the latest session's checkpoints
+harmus checkpoint list --session <id>
+harmus checkpoint restore --session <id>  # refuses files changed after Harmus wrote them
+harmus checkpoint restore --force         # only after inspecting conflicts
+```
+
+Restoration never runs destructive Git commands and never touches a file
+Harmus did not record. User changes are left untouched when they conflict.
+Checkpoints can be disabled with `"checkpoints": false`.
 
 ## Models
 
@@ -79,6 +115,26 @@ Fields:
 	"defaultProvider": null,
 	"confirmBash": false,
 	"maxTurns": 48,
+	"turnTimeout": 1800,
+	"checkpoints": true,
+	"verify": {
+		"auto": true,
+		"commands": [],
+		"testCommands": [],
+		"timeoutSecs": 900
+	},
+	"routing": {
+		"planning": null,
+		"implementation": null,
+		"review": null,
+		"summarization": null
+	},
+	"subagents": {
+		"enabled": false,
+		"maxDelegations": 2,
+		"maxSteps": 12,
+		"allowImplementation": false
+	},
 	"providers": {
 		"my-host": { "baseUrl": "https://…/v1", "apiKey": "…", "kind": "openai" }
 	}
@@ -88,6 +144,10 @@ Fields:
 `harmus config set confirmBash true` makes `bash` tool calls wait for
 approval in hosts that support it.
 
+`routing` is optional. Any unset role uses the session or default model, so a
+single-model configuration stays valid. `turnTimeout` is per turn; `0` disables
+the deadline. Subagents are experimental and disabled by default.
+
 ## harmus-core (the Rust engine, standalone)
 
 ```
@@ -95,7 +155,10 @@ harmus-core rpc                    # stdio JSON-RPC server (used by the TS CLI)
 harmus-core ask <prompt> [--model id] [--cwd dir] [--json] [--max-turns n] [--resume id] [--verify]
 harmus-core plan <goal> [--model id] [--cwd dir] [--json]
 harmus-core verify [--cwd dir]
-harmus-core git [status|diff|log|branches] [--cwd dir]
+harmus-core review [--staged] [--focus text] [paths...]
+harmus-core checkpoint [list|restore] [--session id] [--force]
+harmus-core map [--json]
+harmus-core git [status|diff|summary] [--cwd dir]
 harmus-core models [--provider id]
 harmus-core tools
 harmus-core context [--cwd dir] [--render]
@@ -127,6 +190,13 @@ Inside the TUI:
 | `/context` | list loaded context files |
 | `/status` | session, model, token usage, context percentage |
 | `/compact` | compact the conversation now |
+| `/sessions` | list saved sessions |
+| `/resume <id>` | resume a saved session |
+| `/summary` | show the last task report |
+| `/git` | working-tree summary |
+| `/diff [path]` | show the current diff with added/removed coloring |
+| `/review` | run a read-only review and show findings |
+| `/checkpoint [restore]` | inspect checkpoints or restore agent changes |
 | `/clear` | clear the transcript view |
 | `/quit` | leave |
 
@@ -137,6 +207,13 @@ Inside the TUI:
 | `HARMUS_MODEL` | default model |
 | `HARMUS_PROVIDER` | default provider for bare model names |
 | `HARMUS_MAX_TURNS` | agent loop cap |
+| `HARMUS_TURN_TIMEOUT` | per-turn deadline in seconds (`0` disables) |
+| `HARMUS_PLANNING_MODEL` | routed model for planning |
+| `HARMUS_IMPLEMENTATION_MODEL` | routed model for implementation |
+| `HARMUS_REVIEW_MODEL` | routed model for review |
+| `HARMUS_SUMMARIZATION_MODEL` | routed model for compaction |
+| `HARMUS_SUBAGENTS` | `1` enables experimental subagents |
+| `HARMUS_SUBAGENTS_ALLOW_IMPLEMENTATION` | `1` allows implementation subagents |
 | `HARMUS_BIN_DIR` | where the harmus binaries live |
 | `HARMUS_REPO_DIR` | source checkout (for the launcher) |
 | `HARMUS_HOME` | override `~` for the global dir |

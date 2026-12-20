@@ -9,19 +9,25 @@
 //! Harmus is an independent project.
 
 pub mod agent;
+pub mod checkpoint;
 pub mod compact;
 pub mod config;
 pub mod context;
 pub mod diagnostics;
+pub mod failure;
 pub mod git;
 pub mod ignore;
 pub mod patch;
 pub mod plan;
 pub mod process;
 pub mod providers;
+pub mod repo;
+pub mod report;
+pub mod review;
 pub mod rpc;
 pub mod security;
 pub mod session;
+pub mod subagent;
 pub mod symbols;
 pub mod system;
 pub mod testrunner;

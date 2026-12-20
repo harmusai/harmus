@@ -1,9 +1,11 @@
 //! The agent loop: planning, model streaming, tool execution, context
 //! compaction, loop guards, and self-verification.
 
-use crate::config::{Config, ResolvedModel};
+use crate::config::{Config, ResolvedModel, TaskKind};
+use crate::failure;
 use crate::plan::{planning_prompt, planning_system, Plan};
 use crate::providers::ChatRequest;
+use crate::report::{CommandRecord, FinalReport};
 use crate::security::ApprovalRequest;
 use crate::session::{FileChange, Session};
 use crate::tools::{builtin_tools, Tool, ToolCtx, ToolResult};
@@ -13,7 +15,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// External tool definitions supplied by the host (plugins).
 #[derive(Debug, Clone)]
@@ -58,6 +60,11 @@ pub enum AgentEvent {
     Verification {
         ok: bool,
         skipped: bool,
+        summary: String,
+    },
+    Subagent {
+        role: String,
+        status: String,
         summary: String,
     },
     Notice {
@@ -107,6 +114,11 @@ impl AgentEvent {
             } => {
                 json!({ "type": "verification", "ok": ok, "skipped": skipped, "summary": summary })
             }
+            AgentEvent::Subagent {
+                role,
+                status,
+                summary,
+            } => json!({ "type": "subagent", "role": role, "status": status, "summary": summary }),
             AgentEvent::Notice { text } => json!({ "type": "notice", "text": text }),
         }
     }
@@ -153,8 +165,36 @@ pub struct TurnOutcome {
     pub verification: Option<VerificationReport>,
     pub changes: Vec<FileChange>,
     pub plan: Option<Plan>,
+    /// Commands executed during the turn, for the final report.
+    pub commands: Vec<CommandRecord>,
+    /// Accurate completion report built from recorded state.
+    pub report: Option<FinalReport>,
     /// Working-tree summary after the turn, when in a git repository.
     pub git: Option<String>,
+}
+
+/// Ends an automatically opened task workspace, marking it failed unless the
+/// turn completes successfully.
+struct TaskGuard {
+    session: Arc<Session>,
+    active: bool,
+}
+
+impl TaskGuard {
+    fn complete(mut self) {
+        if self.active {
+            self.session.end_task("completed");
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.session.end_task("failed");
+        }
+    }
 }
 
 /// Run one user request to completion (streaming events through `hooks`).
@@ -167,7 +207,7 @@ pub fn run_turn(
     hooks: &mut AgentHooks,
 ) -> Result<TurnOutcome, String> {
     session.push_message(Message::user_text(user_text));
-    run_loop(session, provider, config, external_tools, hooks)
+    run_loop(session, provider, config, external_tools, user_text, hooks)
 }
 
 /// Run planning mode: produce and store a structured plan without touching
@@ -201,7 +241,14 @@ pub fn run_planning_turn(
                 (emit.emit)(AgentEvent::TextDelta { text });
             }
         };
-        provider.chat(&request, &mut on_delta, &session.cancel)?
+        provider
+            .chat(&request, &mut on_delta, &session.cancel)
+            .map_err(|error| {
+                format!(
+                    "{error}\n\nRecovery: {}",
+                    failure::provider_failure(&error).hint()
+                )
+            })?
     };
     session.add_usage(reply.usage);
     (hooks.emit)(AgentEvent::Usage { usage: reply.usage });
@@ -224,13 +271,33 @@ fn run_loop(
     provider: &dyn crate::providers::Provider,
     config: &Config,
     external_tools: &[ExternalTool],
+    goal: &str,
     hooks: &mut AgentHooks,
 ) -> Result<TurnOutcome, String> {
     let builtin: Vec<Box<dyn Tool>> = builtin_tools();
     let mut specs: Vec<ToolSpec> = builtin.iter().map(|t| t.spec()).collect();
     specs.extend(external_tools.iter().map(|t| t.spec.clone()));
+    if config.subagents.enabled {
+        specs.push(delegate_spec());
+    }
 
     session.cancel.store(false, Ordering::Relaxed);
+    session.set_checkpoints(config.checkpoints);
+    let auto_task = session.current_task().is_none();
+    if auto_task {
+        let title: String = goal
+            .lines()
+            .next()
+            .unwrap_or(goal)
+            .chars()
+            .take(80)
+            .collect();
+        session.begin_task(&title);
+    }
+    let mut task_guard = auto_task.then(|| TaskGuard {
+        session: Arc::clone(session),
+        active: true,
+    });
     let ctx = ToolCtx {
         cwd: session.cwd.clone(),
         root: session.root.clone(),
@@ -253,10 +320,23 @@ fn run_loop(
     let mut call_counts: HashMap<String, u32> = HashMap::new();
     let mut error_counts: HashMap<String, u32> = HashMap::new();
     let mut verification_rounds: u32 = 0;
+    let mut recent_calls: Vec<String> = Vec::new();
+    let mut commands: Vec<CommandRecord> = Vec::new();
+    let mut delegations: u32 = 0;
+    let started_at = Instant::now();
+    let summarizer = summarization_provider(config, session);
 
     loop {
         if session.cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
+        }
+        if config.turn_timeout_secs > 0
+            && started_at.elapsed() >= Duration::from_secs(config.turn_timeout_secs)
+        {
+            return Err(format!(
+                "request exceeded the {}s turn timeout; narrow the task or raise turnTimeout",
+                config.turn_timeout_secs
+            ));
         }
         turn += 1;
         if turn > config.max_turns {
@@ -268,7 +348,8 @@ fn run_loop(
         (hooks.emit)(AgentEvent::TurnStart { turn });
 
         // Compact before the request when history approaches the window.
-        match crate::compact::compact(session, provider, config, &session.cancel) {
+        let compact_provider = summarizer.as_deref().unwrap_or(provider);
+        match crate::compact::compact(session, compact_provider, config, &session.cancel) {
             Ok(Some(compaction)) => {
                 (hooks.emit)(AgentEvent::Compaction {
                     removed: compaction.removed,
@@ -306,7 +387,12 @@ fn run_loop(
                     (emit.emit)(AgentEvent::TextDelta { text });
                 }
             };
-            provider.chat(&req, &mut on_delta, &session.cancel)?
+            provider
+                .chat(&req, &mut on_delta, &session.cancel)
+                .map_err(|error| {
+                    let failure = failure::provider_failure(&error);
+                    format!("{error}\n\nRecovery: {}", failure.hint())
+                })?
         };
 
         session.add_usage(reply.usage);
@@ -357,7 +443,10 @@ fn run_loop(
                 }
             }
             (hooks.emit)(AgentEvent::TurnEnd { turn });
-            finish_outcome(&mut outcome, session);
+            finish_outcome(&mut outcome, session, goal, commands, changes_at_start);
+            if let Some(guard) = task_guard.take() {
+                guard.complete();
+            }
             return Ok(outcome);
         }
 
@@ -384,7 +473,7 @@ fn run_loop(
 
             let signature = format!("{}:{}", call.name, call.input);
             let repeats = {
-                let count = call_counts.entry(signature).or_insert(0);
+                let count = call_counts.entry(signature.clone()).or_insert(0);
                 *count += 1;
                 *count
             };
@@ -402,8 +491,35 @@ fn run_loop(
                 session.push_message(Message::user_blocks(results));
                 return Err(message);
             }
+            recent_calls.push(signature);
+            if recent_calls.len() > 12 {
+                recent_calls.remove(0);
+            }
+            if let Some(period) = repeating_period(&recent_calls) {
+                let message = format!(
+                    "stopped: detected a repeating tool-call cycle of length {period} (for example, the same calls in the same order). Inspect the results and change approach."
+                );
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id: call.id.clone(),
+                    name: call.name.clone(),
+                    content: message.clone(),
+                    is_error: Some(true),
+                });
+                session.push_message(Message::user_blocks(results));
+                return Err(message);
+            }
 
-            let mut result = if let Some(parse_error) = &call.parse_error {
+            let mut result = if call.name == "delegate" {
+                handle_delegate(
+                    config,
+                    session,
+                    provider,
+                    &ctx,
+                    call,
+                    hooks,
+                    &mut delegations,
+                )
+            } else if let Some(parse_error) = &call.parse_error {
                 ToolResult::err(format!(
                     "{}: the tool arguments were not valid JSON ({}). Re-issue the call with a valid JSON object.",
                     call.name, parse_error
@@ -437,12 +553,37 @@ fn run_loop(
             }
 
             let duration_ms = started.elapsed().as_millis() as u64;
+            if call.name == "bash" {
+                let command = call
+                    .input
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if !command.is_empty() {
+                    commands.push(CommandRecord {
+                        command,
+                        source: "bash".into(),
+                        ok: !result.error,
+                        exit: parse_exit_code(&result.output),
+                        duration_ms,
+                        timed_out: result.output.contains("timed out"),
+                    });
+                }
+            }
             (hooks.emit)(AgentEvent::ToolEnd {
                 name: call.name.clone(),
                 output: result.output.clone(),
                 error: result.error,
                 duration_ms,
             });
+
+            let mut model_output = result.output.clone();
+            if result.error {
+                if let Some(classified) = failure::classify_tool(&call.name, &result.output, true) {
+                    model_output.push_str(&classified.guidance());
+                }
+            }
 
             if result.error {
                 let error_key = format!(
@@ -473,7 +614,7 @@ fn run_loop(
             results.push(ContentBlock::ToolResult {
                 tool_use_id: call.id.clone(),
                 name: call.name.clone(),
-                content: crate::util::truncate_str(&result.output, 100 * 1024),
+                content: crate::util::truncate_str(&model_output, 100 * 1024),
                 is_error: Some(result.error),
             });
         }
@@ -493,6 +634,182 @@ fn bash_approval(config: &Config, call: &ToolCall) -> Option<ApprovalRequest> {
         .and_then(Value::as_str)
         .unwrap_or_default();
     crate::security::bash_approval(config, command)
+}
+
+/// The experimental `delegate` tool spec, offered only when subagents are
+/// enabled.
+fn delegate_spec() -> ToolSpec {
+    ToolSpec {
+        name: "delegate".into(),
+        description: "Delegate a bounded, independent task to a subagent. Use research for read-only investigation, review for a read-only code review, and implementation only when explicitly enabled. Subagents cannot delegate again.".into(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "role": {
+                    "type": "string",
+                    "enum": ["research", "review", "implementation"],
+                    "description": "Subagent role"
+                },
+                "task": prop_str("A concrete, self-contained task with the context needed to finish it")
+            },
+            "required": ["role", "task"]
+        }),
+    }
+}
+
+fn prop_str(description: &str) -> Value {
+    json!({ "type": "string", "description": description })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_delegate(
+    config: &Config,
+    _session: &Arc<Session>,
+    provider: &dyn crate::providers::Provider,
+    ctx: &ToolCtx,
+    call: &ToolCall,
+    hooks: &mut AgentHooks,
+    delegations: &mut u32,
+) -> ToolResult {
+    if !config.subagents.enabled {
+        return ToolResult::err(
+            "delegate: subagents are disabled (set subagents.enabled to true to enable this experimental feature)",
+        );
+    }
+    let role_raw = call
+        .input
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let Some(role) = crate::subagent::SubagentRole::parse(role_raw) else {
+        return ToolResult::err(format!(
+            "delegate: unknown role `{role_raw}` (research, review, implementation)"
+        ));
+    };
+    let task = call
+        .input
+        .get("task")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if task.trim().is_empty() {
+        return ToolResult::err("delegate: `task` must not be empty");
+    }
+    if *delegations >= config.subagents.max_delegations {
+        return ToolResult::err(format!(
+            "delegate: delegation limit reached ({} for this request)",
+            config.subagents.max_delegations
+        ));
+    }
+    if role == crate::subagent::SubagentRole::Implementation
+        && !config.subagents.allow_implementation
+    {
+        return ToolResult::err(
+            "delegate: implementation subagents are disabled (set subagents.allowImplementation to enable them)",
+        );
+    }
+    *delegations += 1;
+    (hooks.emit)(AgentEvent::Subagent {
+        role: role.as_str().into(),
+        status: "started".into(),
+        summary: task.chars().take(200).collect(),
+    });
+
+    let limits = crate::subagent::SubagentLimits {
+        max_steps: config.subagents.max_steps,
+        allow_implementation: config.subagents.allow_implementation,
+    };
+    let routed = match role {
+        crate::subagent::SubagentRole::Review => {
+            config.resolve_task_model(TaskKind::Review, None).ok()
+        }
+        crate::subagent::SubagentRole::Implementation => config
+            .resolve_task_model(TaskKind::Implementation, None)
+            .ok(),
+        crate::subagent::SubagentRole::Research => None,
+    };
+    let routed_provider = routed.map(|resolved| provider_for(&resolved));
+    let active_provider: &dyn crate::providers::Provider = routed_provider
+        .as_ref()
+        .map(|provider| provider.as_ref())
+        .unwrap_or(provider);
+    let result = {
+        let approve = hooks
+            .approve
+            .as_ref()
+            .map(|f| f.as_ref() as &dyn Fn(&ApprovalRequest) -> bool);
+        crate::subagent::run(role, task, ctx, active_provider, limits, approve)
+    };
+
+    match result {
+        Ok(outcome) => {
+            (hooks.emit)(AgentEvent::Subagent {
+                role: outcome.role.clone(),
+                status: if outcome.success {
+                    "completed".into()
+                } else {
+                    "incomplete".into()
+                },
+                summary: outcome.summary.chars().take(500).collect(),
+            });
+            ToolResult {
+                output: outcome.render(),
+                error: !outcome.success,
+            }
+        }
+        Err(e) => {
+            (hooks.emit)(AgentEvent::Subagent {
+                role: role.as_str().into(),
+                status: "failed".into(),
+                summary: e.clone(),
+            });
+            ToolResult::err(format!("delegate: {e}"))
+        }
+    }
+}
+
+/// A summarization provider when routing assigns one; otherwise `None`.
+fn summarization_provider(
+    config: &Config,
+    session: &Session,
+) -> Option<Box<dyn crate::providers::Provider>> {
+    config.routing.summarization.as_ref()?;
+    let resolved = config
+        .resolve_task_model(TaskKind::Summarization, Some(&session.model_id()))
+        .ok()?;
+    if resolved.id() == session.model_id() {
+        return None;
+    }
+    Some(provider_for(&resolved))
+}
+
+/// Parse `(exit code Some(1), ...)` from a bash tool result.
+fn parse_exit_code(output: &str) -> Option<i32> {
+    let marker = "(exit code ";
+    let start = output.rfind(marker)? + marker.len();
+    let rest = &output[start..];
+    let end = rest.find(')')?;
+    let code = rest[..end].trim();
+    if code == "None" {
+        return None;
+    }
+    code.parse().ok()
+}
+
+/// Detect A,B,A,B,A,B or A,B,C repeated three times. Period 1 is handled
+/// by the identical-call counter.
+fn repeating_period(calls: &[String]) -> Option<usize> {
+    for period in 2..=3 {
+        let span = period * 3;
+        if calls.len() < span {
+            continue;
+        }
+        let tail = &calls[calls.len() - span..];
+        let pattern = &tail[..period];
+        if (0..3).all(|i| &tail[i * period..(i + 1) * period] == pattern) {
+            return Some(period);
+        }
+    }
+    None
 }
 
 fn execute_call(
@@ -539,6 +856,11 @@ fn effective_system(session: &Session) -> String {
         system.push_str(
             "\n\nKeep this plan current with the `update_plan` tool: mark the step you are working on `in_progress`, and mark steps `completed` or `failed` as you finish them. Send the full step list each time.\n",
         );
+        if plan.blocked_count() > 0 {
+            system.push_str(
+                "\nSome steps are blocked because their dependencies are not completed. Do not start a blocked step; finish or revise the dependency first.\n",
+            );
+        }
     }
     system
 }
@@ -574,8 +896,18 @@ fn verify_if_needed(
     Some(report)
 }
 
-fn finish_outcome(outcome: &mut TurnOutcome, session: &Session) {
-    outcome.changes = session.changes();
+fn finish_outcome(
+    outcome: &mut TurnOutcome,
+    session: &Session,
+    goal: &str,
+    commands: Vec<CommandRecord>,
+    changes_at_start: usize,
+) {
+    outcome.changes = session
+        .changes()
+        .into_iter()
+        .skip(changes_at_start)
+        .collect();
     outcome.plan = session.plan();
     outcome.verification = session.verification();
     outcome.verified = outcome.verification.as_ref().and_then(|report| {
@@ -586,6 +918,24 @@ fn finish_outcome(outcome: &mut TurnOutcome, session: &Session) {
         }
     });
     outcome.git = crate::git::summary(&session.cwd);
+    outcome.commands = commands.clone();
+    let mut report = FinalReport::build(
+        goal,
+        outcome.turns,
+        outcome.tool_calls,
+        &outcome.changes,
+        commands,
+        outcome.verification.clone(),
+        outcome.plan.clone(),
+        outcome.git.clone(),
+        outcome.usage,
+    );
+    if let Some(error) = session.checkpoint_error() {
+        report
+            .remaining
+            .push(format!("checkpoint unavailable: {error}"));
+    }
+    outcome.report = Some(report);
 }
 
 /// Convenience: build a provider for a resolved model (with mock override).
@@ -746,6 +1096,136 @@ mod tests {
     }
 
     #[test]
+    fn failed_tool_results_include_recovery_guidance() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("read", json!({"path": "missing.txt"})),
+            text_turn("could not read it"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "read missing.txt",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        let result = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(result.contains("[failure: missing_file]"), "{result}");
+        assert!(result.contains("Recovery:"), "{result}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stops_repeating_tool_call_cycles() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("b.txt"), "b").unwrap();
+        let mut turns = Vec::new();
+        for _ in 0..3 {
+            turns.push(tool_turn("read", json!({"path": "a.txt"})));
+            turns.push(tool_turn("read", json!({"path": "b.txt"})));
+        }
+        let provider = ScriptedProvider::new(turns);
+        let config = Config {
+            max_repeated_calls: 10,
+            verify: crate::config::VerifySettings {
+                auto: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let err = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "loop",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap_err();
+        assert!(err.contains("repeating tool-call cycle"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn final_report_reflects_recorded_changes_and_commands() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("bash", json!({"command": "echo hello"})),
+            tool_turn(
+                "write",
+                json!({"path": "a.txt", "content": "hello", "force": true}),
+            ),
+            text_turn("all done"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "create a.txt",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        let report = outcome.report.unwrap();
+        assert!(report.success, "{report:?}");
+        assert_eq!(report.goal, "create a.txt");
+        assert_eq!(report.commands.len(), 1);
+        assert!(report.commands[0].ok);
+        assert!(report.files.iter().any(|f| f.path.ends_with("a.txt")));
+        assert_eq!(outcome.commands.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delegate_is_unavailable_when_subagents_are_disabled() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn(
+                "delegate",
+                json!({"role": "research", "task": "find the entry point"}),
+            ),
+            text_turn("done"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "delegate",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        let result = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .find_map(|b| match b {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(result.contains("subagents are disabled"), "{result}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn malformed_tool_arguments_are_reported_not_executed() {
         let (dir, session) = session();
         let mut call = ToolCall::new("c1", "write", json!({}));
@@ -894,6 +1374,58 @@ mod tests {
             has_result,
             "cancelled turn must leave a tool result for every tool call"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn turn_records_a_completed_task_workspace() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn(
+                "write",
+                json!({"path": "note.txt", "content": "hi", "force": true}),
+            ),
+            text_turn("done"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "summarize the repo",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        let tasks = session.task_list();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].title, "summarize the repo");
+        assert_eq!(tasks[0].status, "completed");
+        assert_eq!(tasks[0].files.len(), 1);
+        assert!(tasks[0].files[0].ends_with("note.txt"));
+        assert!(session.current_task_id().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_turn_marks_the_task_failed() {
+        let (dir, session) = session();
+        let flag = session.cancel.clone();
+        let mut hooks = AgentHooks::noop();
+        hooks.emit = Box::new(move |event| {
+            if let AgentEvent::ToolStart { .. } = event {
+                flag.store(true, Ordering::Relaxed);
+            }
+        });
+        let provider = ScriptedProvider::new(vec![tool_turn("ls", json!({}))]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let err = run_turn(&session, &provider, &config, &[], "cancel", &mut hooks).unwrap_err();
+        assert_eq!(err, "cancelled");
+        let tasks = session.task_list();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].status, "failed");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

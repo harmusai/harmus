@@ -219,8 +219,11 @@ fn session_json(session: &Session) -> Value {
         "contextPercent": if window > 0 { (tokens as f64 / window as f64 * 100.0).min(999.0) } else { 0.0 },
         "plan": session.plan().map(|p| p.to_json()),
         "taskSummary": session.task_summary(),
+        "tasks": session.task_list(),
+        "currentTask": session.current_task(),
         "changes": session.changes(),
         "verification": session.verification(),
+        "checkpointError": session.checkpoint_error(),
     })
 }
 
@@ -251,7 +254,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "agentDir": crate::AGENT_DIR,
                 "globalDir": crate::util::global_agent_dir().to_string_lossy(),
                 "model": model,
-                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals"],
+                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals", "review", "checkpoints", "tasks", "repo", "routing", "subagents"],
             }))
         }
         "ping" => Ok(json!("pong")),
@@ -338,6 +341,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "toolMode": resolved.def.tool_mode,
                 "maxOutputTokens": config.max_output_tokens,
                 "timeoutSecs": resolved.def.timeout_secs,
+                "capabilities": config.capabilities_for(&resolved),
             }))
         }
         "model.info" => {
@@ -353,6 +357,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "tools": resolved.def.tools_enabled(),
                 "streaming": true,
                 "maxOutputTokens": config.max_output_tokens,
+                "capabilities": config.capabilities_for(&resolved),
             }))
         }
         "provider.test" => {
@@ -452,6 +457,20 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                         "testCommands": profile.test_commands,
                     },
                 },
+                "routing": {
+                    "planning": config.routing.planning,
+                    "implementation": config.routing.implementation,
+                    "review": config.routing.review,
+                    "summarization": config.routing.summarization,
+                },
+                "subagents": {
+                    "enabled": config.subagents.enabled,
+                    "maxDelegations": config.subagents.max_delegations,
+                    "maxSteps": config.subagents.max_steps,
+                    "allowImplementation": config.subagents.allow_implementation,
+                },
+                "checkpoints": config.checkpoints,
+                "turnTimeout": config.turn_timeout_secs,
                 "projectRoot": config.project_root.to_string_lossy(),
                 "providers": providers,
             }))
@@ -582,7 +601,10 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     .get(&session_id)
                     .cloned()
                     .unwrap_or_default();
-                let resolved = config.resolve_model(Some(&session.model_id()))?;
+                let resolved = config.resolve_task_model(
+                    crate::config::TaskKind::Implementation,
+                    Some(&session.model_id()),
+                )?;
                 session.set_context_window(config.context_window_for(&resolved));
                 let provider = crate::agent::provider_for(&resolved);
 
@@ -663,6 +685,8 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     "verification": outcome.verification,
                     "changes": outcome.changes,
                     "plan": outcome.plan.map(|p| p.to_json()),
+                    "report": outcome.report,
+                    "commands": outcome.commands,
                     "git": outcome.git,
                     "session": session_json(&session),
                 }))
@@ -682,7 +706,8 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| session.cwd.clone());
             let config = Config::load(&cwd);
-            let resolved = config.resolve_model(Some(&session.model_id()))?;
+            let resolved = config
+                .resolve_task_model(crate::config::TaskKind::Planning, Some(&session.model_id()))?;
             session.set_context_window(config.context_window_for(&resolved));
             let provider = crate::agent::provider_for(&resolved);
             let notify_state = Arc::clone(state);
@@ -737,6 +762,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "usage": transcript.usage,
                 "plan": transcript.plan.map(|p| p.to_json()),
                 "taskSummary": transcript.task_summary,
+                "tasks": transcript.tasks,
             }))
         }
         "session.rename" => {
@@ -779,6 +805,155 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 param_str(params, "sessionId").ok_or("session.stats: missing sessionId")?;
             let session = session_by_id(state, session_id)?;
             Ok(session_json(&session))
+        }
+        "session.changes" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.changes: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            Ok(json!({
+                "changes": session.changes(),
+                "tasks": session.task_list(),
+                "currentTask": session.current_task(),
+            }))
+        }
+        "session.verify" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.verify: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            Ok(json!({ "verification": session.verification() }))
+        }
+        "task.begin" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("task.begin: missing sessionId")?;
+            let title = param_str(params, "title").unwrap_or("untitled task");
+            let session = session_by_id(state, session_id)?;
+            let task = session.begin_task(title);
+            Ok(json!({ "task": task }))
+        }
+        "task.end" => {
+            let session_id = param_str(params, "sessionId").ok_or("task.end: missing sessionId")?;
+            let status = param_str(params, "status").unwrap_or("completed");
+            let session = session_by_id(state, session_id)?;
+            match session.end_task(status) {
+                Some(task) => Ok(json!({ "task": task })),
+                None => Err("task.end: no active task".into()),
+            }
+        }
+        "task.list" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("task.list: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            Ok(json!({
+                "tasks": session.task_list(),
+                "current": session.current_task(),
+            }))
+        }
+        "checkpoint.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let root = config.project_root;
+            let session_id = param_str(params, "sessionId")
+                .map(str::to_string)
+                .or_else(|| crate::checkpoint::latest_session(&root))
+                .ok_or("checkpoint.list: no session id and no checkpoints found")?;
+            Ok(json!({
+                "sessionId": session_id,
+                "entries": crate::checkpoint::list(&root, &session_id),
+            }))
+        }
+        "checkpoint.restore" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let root = config.project_root;
+            let session_id = param_str(params, "sessionId")
+                .map(str::to_string)
+                .or_else(|| crate::checkpoint::latest_session(&root))
+                .ok_or("checkpoint.restore: no session id and no checkpoints found")?;
+            let force = params
+                .get("force")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = crate::checkpoint::restore(&root, &session_id, force)?;
+            Ok(json!({ "report": report, "rendered": report.render() }))
+        }
+        "repo.map" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let overview = crate::repo::overview(&config.project_root);
+            Ok(json!({ "overview": overview }))
+        }
+        "repo.impact" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let paths: Vec<String> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                return Err("repo.impact: provide `paths`".into());
+            }
+            let depth = params
+                .get("depth")
+                .and_then(Value::as_u64)
+                .unwrap_or(2)
+                .clamp(1, 8) as usize;
+            let impact = crate::repo::impact(&config.project_root, &paths, depth);
+            Ok(json!({ "impact": impact, "rendered": impact.render() }))
+        }
+        "repo.dependencies" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let graph = crate::repo::dependency_graph(&config.project_root);
+            let edges: Vec<_> = graph.edges.iter().take(2000).collect();
+            Ok(json!({
+                "nodes": graph.nodes.iter().take(5000).collect::<Vec<_>>(),
+                "edges": edges,
+                "truncated": graph.edges.len() > 2000,
+            }))
+        }
+        "review.run" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let staged = params
+                .get("staged")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let paths: Vec<String> = params
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let focus = param_str(params, "focus").unwrap_or("");
+            let resolved = config.resolve_task_model(crate::config::TaskKind::Review, None)?;
+            let provider = crate::agent::provider_for(&resolved);
+            let cancel = AtomicBool::new(false);
+            let report = crate::review::review(
+                &config.project_root,
+                &config,
+                provider.as_ref(),
+                staged,
+                &paths,
+                focus,
+                &cancel,
+            )?;
+            Ok(json!({
+                "report": report,
+                "rendered": report.render(),
+                "model": resolved.id(),
+            }))
         }
         "git.status" => {
             let cwd = cwd_of(params);

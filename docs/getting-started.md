@@ -18,10 +18,17 @@ irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
 
 The installer:
 
-1. installs Bun and the Rust toolchain if missing,
-2. builds `harmus-core` (the engine) and `harmus-tui` (the interface),
-3. puts `harmus`, `harmus-core`, `harmus-tui` into `~/.harmus/bin` and adds
-   it to PATH.
+1. installs Bun if missing,
+2. downloads the checksum-verified prebuilt `harmus-core` (and, on Linux and
+   macOS, `harmus-tui`) for your platform when a matching release exists,
+3. otherwise installs the Rust toolchain and performs a locked source build,
+4. puts `harmus` and `harmus-core` (plus `harmus-tui` on Linux/macOS) into
+   `~/.harmus/bin` and adds it to PATH. Windows uses the CLI; its TUI is not
+   part of the prebuilt archive yet.
+
+With no tag, the installer resolves the latest published release and checks out
+that tag, so the launcher and prebuilt binaries share one version. Existing
+configuration in `~/.harmus/config.json` is never overwritten.
 
 Building from a local checkout:
 
@@ -77,7 +84,20 @@ harmus ask "find the failing test and fix it"
 harmus ask "summarize the build" --model openai/gpt-5.1
 ```
 
-## 5. Verify
+## 5. Review and restore changes
+
+```sh
+harmus review                 # read-only review of the working tree
+harmus review --staged        # review staged changes
+harmus checkpoint             # list files snapshotted before Harmus wrote them
+harmus checkpoint restore     # restore only when no later edits conflict
+```
+
+Harmus never resets your Git repository. Checkpoints only cover files the
+agent recorded, and restoration refuses to overwrite files changed after the
+agent wrote them.
+
+## 6. Verify
 
 ```sh
 harmus doctor       # environment report + offline agent-loop self-test

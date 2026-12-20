@@ -83,6 +83,38 @@ Any OpenAI-compatible endpoint, in `.harmus/settings.json` (project) or
 
 Then `--model my-host/some-model` works everywhere.
 
+## Capabilities
+
+Harmus infers a small capability set from the provider kind and model name:
+tool calling, streaming, structured output, vision, and context window. These
+are conservative; `harmus doctor`, `model.info`, and `model.resolve` expose
+them so the agent does not assume every model behaves the same.
+
+```sh
+harmus doctor          # prints capabilities for the resolved model
+```
+
+## Per-role routing
+
+A single model remains the default. You can optionally route work by role;
+unset roles fall back to the session or default model.
+
+```json
+{
+        "model": "anthropic/claude-sonnet-4-5-20250929",
+        "routing": {
+                "planning": "openai/gpt-5.1",
+                "implementation": "anthropic/claude-sonnet-4-5-20250929",
+                "review": "google/gemini-2.5-pro",
+                "summarization": "ollama/llama3.3"
+        }
+}
+```
+
+Environment equivalents: `HARMUS_PLANNING_MODEL`,
+`HARMUS_IMPLEMENTATION_MODEL`, `HARMUS_REVIEW_MODEL`,
+`HARMUS_SUMMARIZATION_MODEL`. `harmus config` prints the active routing.
+
 ## Switching mid-session
 
 In the TUI: `/model ollama/llama3.3` switches without restarting the

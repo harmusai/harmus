@@ -182,6 +182,7 @@ export async function cmdAsk(args: string[]): Promise<number> {
                                         verification: result.verification,
                                         changes: result.changes,
                                         plan: result.plan,
+                                        report: result.report,
                                         git: result.git,
                                         session: session.sessionId,
                                 }),
@@ -198,9 +199,12 @@ export async function cmdAsk(args: string[]): Promise<number> {
                         } else if (result.verified === null && (result.changes ?? []).length > 0) {
                                 console.error("harmus: warning: changes are unverified");
                         }
+                        for (const issue of result.report?.remaining ?? []) {
+                                console.error(`harmus: remaining: ${issue}`);
+                        }
                 }
                 await bridge.shutdown();
-                return result.verified === false ? 1 : 0;
+                return result.verified === false || result.report?.success === false ? 1 : 0;
         } catch (e) {
                 const message = String(e);
                 if (options.json) {

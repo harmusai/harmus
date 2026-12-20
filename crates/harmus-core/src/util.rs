@@ -127,6 +127,14 @@ pub fn strip_bom(s: &str) -> &str {
     s.strip_prefix('\u{feff}').unwrap_or(s)
 }
 
+/// Stable content hash for change tracking and checkpoint validation.
+pub fn content_hash(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 /// Human byte size.
 pub fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;

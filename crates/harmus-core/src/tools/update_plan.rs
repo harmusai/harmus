@@ -27,7 +27,12 @@ impl Tool for UpdatePlanTool {
                                 "type": "string",
                                 "enum": ["pending", "in_progress", "completed", "failed"]
                             },
-                            "note": prop("Optional short note")
+                            "note": prop("Optional short note"),
+                            "depends_on": {
+                                "type": "array",
+                                "description": "1-based step numbers this step depends on",
+                                "items": { "type": "number" }
+                            }
                         },
                         "required": ["title"]
                     }

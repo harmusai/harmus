@@ -7,7 +7,9 @@
 //! - Google Gemini native protocol
 //! - A mock provider used by the test-suite and `harmus doctor`
 
-use crate::types::{AssistantTurn, Message, ModelInfo, ProviderKind, StreamEvent, ToolSpec};
+use crate::types::{
+    AssistantTurn, Message, ModelCapabilities, ModelInfo, ProviderKind, StreamEvent, ToolSpec,
+};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -33,6 +35,11 @@ pub trait Provider: Send + Sync {
     fn api_base(&self) -> &str;
     fn kind(&self) -> ProviderKind {
         ProviderKind::Api
+    }
+    /// What this provider implementation supports. Defaults reflect the
+    /// streaming + tool-calling baseline every built-in provider meets.
+    fn capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities::default()
     }
     /// List models offered by this provider (live when possible, catalog
     /// fallback).

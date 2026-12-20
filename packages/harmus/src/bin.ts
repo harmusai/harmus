@@ -44,6 +44,9 @@ ${accent("COMMANDS")}
   plugins            list/info/enable/disable/validate/config/create/run
   config             show merged settings; get <key>; set <key> <value>
   verify             run project checks (cargo, bun, pytest, go test, make)
+  review             review current changes without modifying files
+  checkpoint         list or restore agent-generated changes
+  map                repository overview: languages, build, tests, entry points
   doctor             environment and self-test report
   version            print the version
 
@@ -98,6 +101,18 @@ async function main(): Promise<number> {
                         return await cmdDoctor();
                 case "verify": {
                         const result = spawnSync(findCore(), ["verify", ...rest], { stdio: "inherit" });
+                        return result.status ?? 1;
+                }
+                case "review": {
+                        const result = spawnSync(findCore(), ["review", ...rest], { stdio: "inherit" });
+                        return result.status ?? 1;
+                }
+                case "checkpoint": {
+                        const result = spawnSync(findCore(), ["checkpoint", ...rest], { stdio: "inherit" });
+                        return result.status ?? 1;
+                }
+                case "map": {
+                        const result = spawnSync(findCore(), ["map", ...rest], { stdio: "inherit" });
                         return result.status ?? 1;
                 }
                 case "version":

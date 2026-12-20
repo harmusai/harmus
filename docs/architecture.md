@@ -53,6 +53,11 @@ one JSON object per line.
 | `session.create` `{cwd, model?, tools?}` | new session; `tools` registers plugin tools |
 | `session.resume` `{id}` | reopen a saved session with its history |
 | `session.send` `{sessionId, text, verify?}` | run one request through the loop |
+| `session.info` | session metadata, usage, plan, tasks, changes |
+| `session.changes` | files changed by the agent |
+| `task.begin` / `task.end` / `task.list` | task workspaces |
+| `repo.map` / `repo.dependencies` / `repo.impact` | repository overview and dependency graph |
+| `review.run` | read-only code review |
 | `session.plan` `{sessionId, goal}` | plan without offering tools |
 | `session.cancel` `{sessionId}` | cancel the running request |
 | `session.list` / `session.load` | saved sessions and transcripts |
@@ -63,7 +68,8 @@ one JSON object per line.
 
 **Core → client (notifications):** `harmus/event` carries the agent
 stream — `turn_start`, `text_delta`, `tool_start`, `tool_end`, `usage`,
-`turn_end`.
+`turn_end`, `plan`, `compaction`, `verification`, `subagent`, and
+`notice`.
 
 **Core → client (requests):** when the model calls a *plugin* tool, the
 core sends a `harmus/externalTool` request with `{name, input}` and blocks
@@ -80,16 +86,22 @@ One `session.send` request:
 3. the provider streams a response — text deltas are events;
 4. tool calls execute sequentially (built-in in Rust, plugin tools via the
    callback above); results return as tool-result blocks;
-5. repeated identical calls and the turn cap (`maxTurns`, default 48)
+5. repeated identical calls, repeated error/call cycles, the turn cap
+   (`maxTurns`, default 48), and the per-turn deadline (`turnTimeout`)
    stop runaway loops; cancellation is checked between calls and while a
    shell command runs;
-6. every message is appended to the JSONL transcript as it happens;
-7. when the estimated history exceeds the compaction threshold, older
+6. each turn opens a task workspace with the goal and records affected
+   files; failed tools are classified with recovery guidance before the
+   result goes back to the model;
+7. every message is appended to the JSONL transcript as it happens;
+8. when the estimated history exceeds the compaction threshold, older
    messages are replaced by a summary while recent messages, the task
    summary, and the system prompt are preserved;
-8. if verification is requested and files changed, project checks run and
+9. if verification is requested and files changed, project checks run and
    the result is attached to the turn — the CLI never reports an
-   unverified change as verified.
+   unverified change as verified;
+10. the turn ends with a completion report: goal, files, commands,
+    verification, plan, and remaining issues.
 
 Planning mode uses the same provider without tools: the goal goes in, a
 JSON plan comes out, and the plan is stored on the session. `update_plan`
@@ -125,7 +137,9 @@ license files shipped inside the downloaded archive.
 
 `.harmus/sessions/<timestamp>-<id>.jsonl` — a header record
 (`type: session`, model, cwd, product), then append-only records:
-`message`, `usage`, `plan`, `compact`, `meta` (rename), and `summary`.
+`message`, `usage`, `plan`, `compact`, `meta` (rename), `summary`,
+`task`, and `change` records. Checkpoints live in
+`.harmus/checkpoints/<session>/`, outside the transcript.
 Older transcripts remain readable because every new record type is
 additive.
 
