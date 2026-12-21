@@ -155,6 +155,12 @@ impl Ui {
         self.push(Entry::new(EntryKind::Notice, "", text));
     }
 
+    /// Takes the queued prompt without holding its borrow across the caller's
+    /// repaint, which reads the queue to show the `queued` marker.
+    fn take_queued(&self) -> Option<String> {
+        self.queued.borrow_mut().take()
+    }
+
     fn set_activity(&self, activity: Option<String>) {
         *self.activity.borrow_mut() = activity;
         self.dirty.set(true);
@@ -659,14 +665,16 @@ fn main() -> opentui::Result<()> {
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+p") {
-                if let Some(text) = st.history.borrow_mut().previous(&st.prompt.text()) {
+                let previous = st.history.borrow_mut().previous(&st.prompt.text());
+                if let Some(text) = previous {
                     set_prompt(&st, &text);
                 }
                 refresh_detail(&st);
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+n") {
-                if let Some(text) = st.history.borrow_mut().next() {
+                let next = st.history.borrow_mut().next();
+                if let Some(text) = next {
                     set_prompt(&st, &text);
                 }
                 refresh_detail(&st);
@@ -890,7 +898,7 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     }
 
     if completed {
-        let queued = st.ui.queued.borrow_mut().take();
+        let queued = st.ui.take_queued();
         if let Some(text) = queued {
             start_turn(cx.app(), st, text);
             changed = true;
@@ -961,7 +969,7 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
 fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, String>) -> bool {
     if st.ui.discard.get() {
         st.ui.finish_discard();
-        if let Some(text) = st.ui.queued.borrow_mut().take() {
+        if let Some(text) = st.ui.take_queued() {
             if st.prompt.text().trim().is_empty() {
                 set_prompt(st, &text);
             }
@@ -1030,7 +1038,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
     };
     if !completed {
         // A queued prompt was not run; put it back so it is not lost.
-        if let Some(text) = st.ui.queued.borrow_mut().take() {
+        if let Some(text) = st.ui.take_queued() {
             if st.prompt.text().trim().is_empty() {
                 set_prompt(st, &text);
             }
@@ -1380,7 +1388,7 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             schedule(cx.app(), st);
         }
         "/clear" => {
-            let queued = st.ui.queued.borrow_mut().take();
+            let queued = st.ui.take_queued();
             if st.ui.running.get() {
                 if let Some((_, reply)) = st.ui.approval.borrow_mut().take() {
                     let _ = reply.send(false);
@@ -1816,10 +1824,14 @@ fn write_viewport(
     };
     let mut window = Vec::with_capacity(visible);
     if total < visible {
-        // Short conversations start at the top; only a full viewport follows
-        // the bottom of the transcript.
-        window.extend(rows.iter().cloned());
-        window.extend(std::iter::repeat_with(StyledLine::default).take(visible - total));
+        let padding = visible - total;
+        if follow {
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+            window.extend(rows.iter().cloned());
+        } else {
+            window.extend(rows.iter().cloned());
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+        }
     } else {
         window.extend(rows[top..top + visible].iter().cloned());
     }
@@ -2508,6 +2520,15 @@ mod tests {
             transcript.push(Entry::new(EntryKind::User, "", "hello"));
         }
         ui
+    }
+
+    #[test]
+    fn taking_a_queued_prompt_releases_the_borrow() {
+        let ui = Ui::new();
+        *ui.queued.borrow_mut() = Some("next".into());
+        assert_eq!(ui.take_queued().as_deref(), Some("next"));
+        assert!(ui.queued.try_borrow().is_ok());
+        assert_eq!(ui.take_queued(), None);
     }
 
     #[test]
