@@ -106,6 +106,8 @@ struct SearchState {
     truncated: bool,
     saved_follow: bool,
     saved_top: usize,
+    revision: u64,
+    width: usize,
 }
 
 impl Ui {
@@ -910,6 +912,16 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
             }
             changed = true;
         }
+    } else if changed && st.ui.running.get() {
+        // Keep the row count current while the user reads scrollback, without
+        // replaying the transcript or moving the viewport.
+        let rows = st.ui.transcript.borrow_mut().flush(width);
+        if !rows.is_empty() {
+            st.ui
+                .scroll_total
+                .set(st.ui.scroll_total.get().saturating_add(rows.len()));
+            refresh_detail(st);
+        }
     }
     st.ui.dirty.set(false);
 
@@ -1384,26 +1396,70 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FooterLayout {
+    prompt_height: u16,
+    footer_height: u16,
+    show_status: bool,
+    show_detail: bool,
+}
+
+/// Keep two transcript rows down to five terminal rows, and one row at four.
+/// The prompt border accounts for two of the footer rows.
+fn footer_layout(height: u16) -> FooterLayout {
+    if height >= 9 {
+        FooterLayout {
+            prompt_height: 3,
+            footer_height: FOOTER_HEIGHT,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 8 {
+        FooterLayout {
+            prompt_height: 2,
+            footer_height: 6,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 7 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 5,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 6 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 4,
+            show_status: true,
+            show_detail: false,
+        }
+    } else if height >= 4 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 3,
+            show_status: false,
+            show_detail: false,
+        }
+    } else {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: height.max(1),
+            show_status: false,
+            show_detail: false,
+        }
+    }
+}
+
 fn apply_layout(st: &AppState) {
     let (_width, height) = st.footer.terminal_size();
-    let (prompt_height, footer_height, show_status, show_detail) = if height >= 7 {
-        (3, FOOTER_HEIGHT, true, true)
-    } else if height >= 6 {
-        (2, 6, true, true)
-    } else if height >= 5 {
-        (1, 5, true, true)
-    } else if height >= 4 {
-        (1, 4, true, false)
-    } else if height >= 3 {
-        (1, 3, false, false)
-    } else {
-        (1, height.max(1), false, false)
-    };
-    let _ = st.prompt.height(prompt_height);
-    let _ = st.status.visible(show_status);
-    let _ = st.detail.visible(show_detail);
-    if st.footer.footer_height() != footer_height {
-        let _ = st.footer.set_footer_height(footer_height);
+    let layout = footer_layout(height);
+    let _ = st.prompt.height(layout.prompt_height);
+    let _ = st.status.visible(layout.show_status);
+    let _ = st.detail.visible(layout.show_detail);
+    if st.footer.footer_height() != layout.footer_height {
+        let _ = st.footer.set_footer_height(layout.footer_height);
     }
     refresh_detail(st);
 }
@@ -1433,6 +1489,8 @@ fn start_search(st: &AppState, query: &str) {
         truncated: results.truncated,
         saved_follow,
         saved_top,
+        revision: st.ui.transcript.borrow().revision(),
+        width: content_width(st),
     });
     show_search_hit(st);
 }
@@ -1483,11 +1541,13 @@ fn refresh_search(st: &AppState) {
     let Some(mut search) = st.ui.search.borrow_mut().take() else {
         return;
     };
-    let results = st
-        .ui
-        .transcript
-        .borrow()
-        .search(&search.query, content_width(st));
+    let width = content_width(st);
+    let revision = st.ui.transcript.borrow().revision();
+    if search.revision == revision && search.width == width {
+        *st.ui.search.borrow_mut() = Some(search);
+        return;
+    }
+    let results = st.ui.transcript.borrow().search(&search.query, width);
     if results.hits.is_empty() {
         st.ui.scroll_follow.set(search.saved_follow);
         st.ui.scroll_top.set(search.saved_top);
@@ -1498,6 +1558,8 @@ fn refresh_search(st: &AppState) {
     search.index = search.index.min(results.hits.len() - 1);
     search.hits = results.hits;
     search.truncated = results.truncated;
+    search.revision = revision;
+    search.width = width;
     *st.ui.search.borrow_mut() = Some(search);
 }
 
@@ -1859,13 +1921,30 @@ fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let visible = visible_rows(st);
+    if visible == 0 {
+        return Ok(());
+    }
+    // A one-row scrollback cannot absorb a multi-row write; keep the newest
+    // row visible and let replay supply history when the user scrolls.
+    let rows = if visible == 1 {
+        vec![rows.last().cloned().expect("rows is not empty")]
+    } else {
+        rows
+    };
     for batch in rows.chunks(MAX_BATCH_ROWS) {
         let view = View::new(st.scrollback.app()).direction(FlexDirection::Column);
         for line in batch {
             let row = styled_row(st.scrollback.app(), line, &st.theme);
             view.child(&row);
         }
-        let snapshot = st.scrollback.snapshot(&view, SnapshotOptions::default())?;
+        let snapshot = st.scrollback.snapshot(
+            &view,
+            SnapshotOptions {
+                trailing_newline: false,
+                ..SnapshotOptions::default()
+            },
+        )?;
         st.footer.write(snapshot)?;
     }
     Ok(())
@@ -2408,6 +2487,72 @@ mod tests {
             transcript.push(Entry::new(EntryKind::User, "", "hello"));
         }
         ui
+    }
+
+    #[test]
+    fn tiny_layouts_keep_a_transcript_row_where_possible() {
+        for height in 4..=24 {
+            let layout = footer_layout(height);
+            assert!(
+                layout.footer_height < height,
+                "height {height} left no transcript row: {layout:?}"
+            );
+        }
+        for height in 5..=24 {
+            let layout = footer_layout(height);
+            assert!(
+                height - layout.footer_height >= 2,
+                "height {height} left only one transcript row: {layout:?}"
+            );
+        }
+        assert_eq!(
+            footer_layout(8),
+            FooterLayout {
+                prompt_height: 2,
+                footer_height: 6,
+                show_status: true,
+                show_detail: true,
+            }
+        );
+        assert_eq!(
+            footer_layout(7),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 5,
+                show_status: true,
+                show_detail: true,
+            }
+        );
+        assert_eq!(
+            footer_layout(6),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 4,
+                show_status: true,
+                show_detail: false,
+            }
+        );
+        assert_eq!(
+            footer_layout(5),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 3,
+                show_status: false,
+                show_detail: false,
+            }
+        );
+        assert_eq!(
+            footer_layout(4),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 3,
+                show_status: false,
+                show_detail: false,
+            }
+        );
+        assert_eq!(footer_layout(3).footer_height, 3);
+        assert_eq!(footer_layout(2).footer_height, 2);
+        assert_eq!(footer_layout(1).footer_height, 1);
     }
 
     #[test]

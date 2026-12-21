@@ -66,6 +66,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   moving the viewport
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
+- Small terminals keep two transcript rows down to five terminal rows (one at
+  four), and a one- or two-row scrollback no longer hides the newest row
+- The scrolled row count updates while a reply streams, without moving the
+  viewport, and repeated `/find next`/`/find prev` reuse cached matches until
+  the transcript or width changes
 
 ## [0.4.0] - 2026-12-20
 
