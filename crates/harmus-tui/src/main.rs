@@ -1422,9 +1422,7 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             }
             st.ui.begin_clear();
             if let Some(text) = queued {
-                if st.prompt.text().trim().is_empty() {
-                    set_prompt(st, &text);
-                }
+                restore_queued(st, text);
             }
             st.ui.request_replay();
             cx.app().focus(&st.prompt);
