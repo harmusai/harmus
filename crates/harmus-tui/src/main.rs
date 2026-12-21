@@ -999,9 +999,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
     if st.ui.discard.get() {
         st.ui.finish_discard();
         if let Some(text) = st.ui.take_queued() {
-            if st.prompt.text().trim().is_empty() {
-                set_prompt(st, &text);
-            }
+            restore_queued(st, text);
         }
         refresh_detail(st);
         st.ui.dirty.set(true);
@@ -1068,10 +1066,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
     if !completed {
         // A queued prompt was not run; put it back so it is not lost.
         if let Some(text) = st.ui.take_queued() {
-            if st.prompt.text().trim().is_empty() {
-                set_prompt(st, &text);
-            }
-            st.ui.notice("the queued message is back in the input box");
+            restore_queued(st, text);
         }
     }
     refresh_detail(st);
@@ -1502,6 +1497,23 @@ fn prompt_row_count(text: &str) -> u16 {
 
 fn prompt_rows(st: &AppState) -> u16 {
     prompt_row_count(&st.prompt.text())
+}
+
+/// Puts an unrun queued prompt back in the composer. If the user typed a new
+/// draft while the turn was running, the draft moves to history rather than
+/// being overwritten or dropping the queued prompt.
+fn restore_queued(st: &AppState, text: String) {
+    let draft = st.prompt.text();
+    if draft.trim().is_empty() {
+        set_prompt(st, &text);
+        st.ui.notice("the queued message is back in the input box");
+        return;
+    }
+    st.history.borrow_mut().push(&draft);
+    st.history.borrow_mut().reset();
+    set_prompt(st, &text);
+    st.ui
+        .notice("queued message restored; your draft is in history (Ctrl+P)");
 }
 
 fn set_prompt(st: &AppState, text: impl AsRef<str>) {

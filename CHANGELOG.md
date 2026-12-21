@@ -74,6 +74,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   name in half
 - A second prompt sent while one is already queued stays in the composer and
   reports that a message is already queued, instead of replacing the first one
+- Cancelling while a prompt is queued and a separate draft is in the composer
+  restores the queued prompt and keeps the draft in input history
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
 - Small terminals keep two transcript rows down to five terminal rows (one at
