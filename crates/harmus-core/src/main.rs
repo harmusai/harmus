@@ -331,8 +331,11 @@ fn cmd_ask(args: &[String]) -> i32 {
             if !json_mode {
                 let usage = outcome.usage;
                 eprintln!(
-                    "\n# done: {} turn(s), {} tool call(s), {} in / {} out tokens",
-                    outcome.turns, outcome.tool_calls, usage.input_tokens, usage.output_tokens
+                    "\n# done: {}, {}, {} in / {} out tokens",
+                    harmus_core::util::plural(outcome.turns as usize, "turn"),
+                    harmus_core::util::plural(outcome.tool_calls as usize, "tool call"),
+                    usage.input_tokens,
+                    usage.output_tokens
                 );
                 if let Some(report) = &outcome.verification {
                     eprintln!("# {}", report.summary_line());

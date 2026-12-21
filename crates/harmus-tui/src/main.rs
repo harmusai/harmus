@@ -22,6 +22,7 @@ use harmus_core::security::ApprovalRequest;
 use harmus_core::session::{self, Session};
 use harmus_core::system::build_system_prompt;
 use harmus_core::verify::VerificationReport;
+use opentui::input::KeyEventKind;
 use opentui::native::MouseTracking;
 use opentui::prelude::*;
 use opentui::split::{Scrollback, SnapshotOptions, SplitFooter};
@@ -33,9 +34,9 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use transcript::{Entry, EntryKind, Transcript};
+use transcript::{Entry, EntryKind, SearchHit, Transcript};
 
-const FOOTER_HEIGHT: u16 = 8;
+const FOOTER_HEIGHT: u16 = 7;
 /// How often the pump drains worker messages while something is happening.
 const PUMP_INTERVAL: Duration = Duration::from_millis(33);
 /// The spinner changes at this rate; the rest of the status line is cached.
@@ -51,8 +52,13 @@ const MAX_BATCH_ROWS: usize = 256;
 const BACKGROUND_GRACE: Duration = Duration::from_secs(30);
 const CANCEL_REPEAT: Duration = Duration::from_millis(300);
 const CANCEL_GRACE: Duration = Duration::from_millis(800);
-const DEFAULT_DETAIL: &str =
-    " Enter sends · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancels";
+const IDLE_DETAIL: &str =
+    " Enter sends · Ctrl+J newline · Ctrl+P/N history · Ctrl+O expand · Esc quits";
+const IDLE_DETAIL_NARROW: &str = " Enter sends · Ctrl+J newline · Esc quits";
+const IDLE_DETAIL_COMPACT: &str = " Enter sends · Ctrl+J newline · Esc";
+const IDLE_DETAIL_TINY: &str = " Esc quits · Ctrl+O expand";
+const DRAFT_DETAIL: &str = " Enter sends · Ctrl+J newline · Esc clears · Ctrl+O expand";
+const RUNNING_DETAIL: &str = " typing works · Enter queues · Esc cancels";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 #[derive(Clone)]
@@ -61,19 +67,47 @@ struct Ui {
     dirty: Rc<Cell<bool>>,
     running: Rc<Cell<bool>>,
     spinner: Rc<Cell<usize>>,
-    approval: Rc<RefCell<Option<mpsc::Sender<bool>>>>,
+    approval: Rc<RefCell<Option<PendingApproval>>>,
     queued: Rc<RefCell<Option<String>>>,
     activity: Rc<RefCell<Option<String>>>,
     last_status: Rc<RefCell<String>>,
     tokens: Rc<RefCell<(usize, u64)>>,
     tokens_at: Rc<Cell<Instant>>,
-    kind: Rc<RefCell<(String, String)>>,
     replay_at: Rc<Cell<Option<Instant>>>,
     pump_scheduled: Rc<Cell<bool>>,
     last_spinner: Rc<Cell<Instant>>,
     pending: Rc<Cell<usize>>,
     pending_until: Rc<Cell<Option<Instant>>>,
     cancel_at: Rc<Cell<Option<Instant>>>,
+    /// A cleared turn still finishing: its events must not repopulate the view.
+    discard: Rc<Cell<bool>>,
+    search: Rc<RefCell<Option<SearchState>>>,
+    /// Whether new output should follow the bottom of the transcript.
+    scroll_follow: Rc<Cell<bool>>,
+    /// First visible rendered row when the user has scrolled away from the bottom.
+    scroll_top: Rc<Cell<usize>>,
+    /// Rendered rows at the last scroll measurement.
+    scroll_total: Rc<Cell<usize>>,
+    /// Rendered rows, reused across scroll steps until the transcript changes.
+    rows_cache: Rc<RefCell<Option<RowCache>>>,
+}
+
+struct RowCache {
+    width: usize,
+    revision: u64,
+    rows: Rc<Vec<StyledLine>>,
+}
+
+#[derive(Clone)]
+struct SearchState {
+    query: String,
+    hits: Vec<SearchHit>,
+    index: usize,
+    truncated: bool,
+    saved_follow: bool,
+    saved_top: usize,
+    revision: u64,
+    width: usize,
 }
 
 impl Ui {
@@ -89,13 +123,18 @@ impl Ui {
             last_status: Rc::new(RefCell::new(String::new())),
             tokens: Rc::new(RefCell::new((usize::MAX, 0))),
             tokens_at: Rc::new(Cell::new(Instant::now() - STATUS_REFRESH * 2)),
-            kind: Rc::new(RefCell::new((String::new(), String::new()))),
             replay_at: Rc::new(Cell::new(None)),
             pump_scheduled: Rc::new(Cell::new(false)),
             last_spinner: Rc::new(Cell::new(Instant::now())),
             pending: Rc::new(Cell::new(0)),
             pending_until: Rc::new(Cell::new(None)),
             cancel_at: Rc::new(Cell::new(None)),
+            discard: Rc::new(Cell::new(false)),
+            search: Rc::new(RefCell::new(None)),
+            scroll_follow: Rc::new(Cell::new(true)),
+            scroll_top: Rc::new(Cell::new(0)),
+            scroll_total: Rc::new(Cell::new(0)),
+            rows_cache: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -116,6 +155,29 @@ impl Ui {
         self.push(Entry::new(EntryKind::Notice, "", text));
     }
 
+    /// Takes the queued prompt without holding its borrow across the caller's
+    /// repaint, which reads the queue to show the `queued` marker.
+    fn take_queued(&self) -> Option<String> {
+        self.queued.borrow_mut().take()
+    }
+
+    /// Takes the active search so the caller can update it without holding
+    /// the borrow across transcript measurement or a repaint.
+    fn take_search(&self) -> Option<SearchState> {
+        self.search.borrow_mut().take()
+    }
+
+    /// Queues one prompt for the next turn. A second prompt is refused so the
+    /// first one is not silently replaced.
+    fn queue_prompt(&self, text: String) -> bool {
+        let mut queued = self.queued.borrow_mut();
+        if queued.is_some() {
+            return false;
+        }
+        *queued = Some(text);
+        true
+    }
+
     fn set_activity(&self, activity: Option<String>) {
         *self.activity.borrow_mut() = activity;
         self.dirty.set(true);
@@ -130,6 +192,39 @@ impl Ui {
     fn defer_replay(&self, at: Instant) {
         self.replay_at.set(Some(at));
         self.dirty.set(true);
+    }
+
+    /// Clears the view. A running turn is cancelled by the caller; its late
+    /// events are dropped until its completion arrives.
+    fn begin_clear(&self) -> bool {
+        let running = self.running.get();
+        if running {
+            self.discard.set(true);
+        }
+        self.transcript.borrow_mut().clear();
+        *self.search.borrow_mut() = None;
+        self.reset_scroll();
+        self.dirty.set(true);
+        running
+    }
+
+    fn reset_scroll(&self) {
+        self.scroll_follow.set(true);
+        self.scroll_top.set(0);
+        self.scroll_total.set(0);
+        *self.rows_cache.borrow_mut() = None;
+    }
+
+    fn accepts_events(&self) -> bool {
+        !self.discard.get()
+    }
+
+    /// Ends a cancelled turn whose events were discarded.
+    fn finish_discard(&self) {
+        self.discard.set(false);
+        self.running.set(false);
+        self.set_activity(None);
+        self.transcript.borrow_mut().finalize_stream();
     }
 
     fn begin_background(&self) {
@@ -164,6 +259,7 @@ impl Ui {
 }
 
 type SharedSession = Rc<RefCell<Arc<Session>>>;
+type PendingApproval = (ApprovalRequest, mpsc::Sender<bool>);
 
 enum UiMsg {
     Event(AgentEvent),
@@ -189,6 +285,8 @@ struct AppState {
     status: Text,
     detail: Text,
     prompt: Textarea,
+    /// Prompt content rows currently applied to the footer layout.
+    prompt_rows: Cell<u16>,
     history: Rc<RefCell<History>>,
     theme: Theme,
 }
@@ -309,12 +407,14 @@ fn main() -> opentui::Result<()> {
 
     let session: SharedSession = Rc::new(RefCell::new(session));
 
+    pin_footer_to_bottom();
+
     let mut options = AppOptions {
         exit_on_ctrl_c: false,
         ..AppOptions::default()
     };
     options.host.split_footer = Some(FOOTER_HEIGHT);
-    options.host.terminal.mouse = MouseTracking::Off;
+    options.host.terminal.mouse = MouseTracking::Buttons;
     let app = stage("cannot initialize the terminal", App::new(options))?;
     let theme = app.theme();
     let footer = SplitFooter::of(app.session()).expect("the app runs in a split footer");
@@ -323,10 +423,9 @@ fn main() -> opentui::Result<()> {
     let status = Text::new(&app, "").fg(theme.muted);
     let detail = Text::new(&app, "").fg(theme.muted);
     let prompt = Textarea::new(&app)
-        .placeholder("Ask Harmus…  Enter sends · Shift+Enter newline · /help")
+        .placeholder("Ask Harmus…")
         .height(3)
         .bind("enter", EditorAction::Submit)
-        .bind("linefeed", EditorAction::Submit)
         .bind("shift+enter", EditorAction::Newline)
         .bind("ctrl+j", EditorAction::Newline);
     app.root()
@@ -353,32 +452,36 @@ fn main() -> opentui::Result<()> {
         status: status.clone(),
         detail: detail.clone(),
         prompt: prompt.clone(),
+        prompt_rows: Cell::new(0),
         history: Rc::new(RefCell::new(History::default())),
         theme,
     };
 
-    // Banner and any resumed transcript.
+    // Banner and any resumed transcript. Only the banner is marked as the
+    // header, so a later /resume replaces the conversation without leaving
+    // the previous session list behind.
     {
         let session = session.borrow().clone();
         ui.info(format!(
-            "Harmus v{} · model {} · {}",
+            "Harmus v{} · {}",
             harmus_core::VERSION,
-            session.model_id(),
-            cwd.display()
+            session.model_id()
         ));
         ui.info(format!(
-            "{} markdown context file(s) · /help for commands · Esc cancels a run or quits",
-            session.context_files.len()
+            "{} · {}",
+            cwd.display(),
+            plural(session.context_files.len(), "context file")
         ));
+        ui.transcript.borrow_mut().mark_header();
         if resumed.is_some() {
-            ui.info(format!(
-                "resumed session {} — {} message(s)",
-                session.id,
-                session.message_count()
-            ));
             ui.transcript
                 .borrow_mut()
                 .load(transcript_entries(&session));
+            ui.info(format!(
+                "resumed session {} — {}",
+                session.id,
+                plural(session.message_count(), "message")
+            ));
         }
     }
     apply_layout(&state);
@@ -388,11 +491,20 @@ fn main() -> opentui::Result<()> {
         .transcript
         .borrow_mut()
         .flush(content_width(&state));
+    state.ui.scroll_total.set(banner_rows.len());
     stage(
         "cannot write the transcript",
         write_rows(&state, banner_rows),
     )?;
     state.ui.dirty.set(false);
+
+    {
+        let st = state.clone();
+        prompt.clone().on_change(move |cx, _text| {
+            apply_layout(&st);
+            schedule(cx.app(), &st);
+        });
+    }
 
     // Submit handler.
     {
@@ -402,33 +514,89 @@ fn main() -> opentui::Result<()> {
             if line.is_empty() {
                 return;
             }
-            if let Some(reply) = st.ui.approval.borrow_mut().take() {
-                let approved = matches!(line.to_lowercase().as_str(), "y" | "yes");
-                let _ = reply.send(approved);
-                st.prompt.set_text("");
-                st.ui.notice(if approved { "approved" } else { "denied" });
-                st.ui.set_activity(None);
-                st.detail.set_text(detail_for(st.footer.terminal_size().0));
-                schedule(cx.app(), &st);
-                return;
+            let pending = st.ui.approval.borrow_mut().take();
+            if let Some((request, reply)) = pending {
+                let answer = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                let approved = match answer.as_str() {
+                    "y" | "yes" => Some(true),
+                    "n" | "no" => Some(false),
+                    _ => None,
+                };
+                if let Some(approved) = approved {
+                    let _ = reply.send(approved);
+                    set_prompt(&st, "");
+                    st.ui.notice(format!(
+                        "{}: {}",
+                        if approved { "approved" } else { "denied" },
+                        one_line(&request.command)
+                    ));
+                    st.ui.set_activity(None);
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                    return;
+                } else if line.starts_with('/') {
+                    // Commands stay available during approval; /clear can
+                    // cancel the turn and the rest leave the request pending.
+                    *st.ui.approval.borrow_mut() = Some((request, reply));
+                } else {
+                    // Keep the approval pending and treat this as the next
+                    // prompt, not as a silent denial.
+                    *st.ui.approval.borrow_mut() = Some((request, reply));
+                    if !st.ui.queue_prompt(line.clone()) {
+                        st.ui
+                            .notice("a message is already queued — wait or press Esc");
+                        refresh_detail(&st);
+                        schedule(cx.app(), &st);
+                        return;
+                    }
+                    st.history.borrow_mut().push(&line);
+                    st.history.borrow_mut().reset();
+                    set_prompt(&st, "");
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                    return;
+                }
             }
             if line.starts_with('/') {
-                st.prompt.set_text("");
+                set_prompt(&st, "");
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
+                // A command reports in the transcript. Reveal its output and
+                // leave find mode, except for /find itself.
+                if line.split_whitespace().next() != Some("/find") {
+                    *st.ui.search.borrow_mut() = None;
+                    if !st.ui.scroll_follow.get() {
+                        st.ui.scroll_follow.set(true);
+                        st.ui.request_replay();
+                    }
+                }
                 handle_command(cx, &st, line);
+                refresh_detail(&st);
+                schedule(cx.app(), &st);
                 return;
             }
             if st.ui.running.get() {
                 // Keep the text instead of discarding it: it runs when the
                 // current turn finishes.
-                *st.ui.queued.borrow_mut() = Some(line);
-                st.prompt.set_text("");
-                st.detail.set_text("queued · Esc cancels the current turn");
+                if !st.ui.queue_prompt(line.clone()) {
+                    st.ui
+                        .notice("a message is already queued — wait or press Esc");
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                    return;
+                }
+                st.history.borrow_mut().push(&line);
+                st.history.borrow_mut().reset();
+                set_prompt(&st, "");
+                refresh_detail(&st);
                 schedule(cx.app(), &st);
                 return;
             }
-            st.prompt.set_text("");
+            set_prompt(&st, "");
             st.history.borrow_mut().push(&line);
             st.history.borrow_mut().reset();
             start_turn(cx.app(), &st, line);
@@ -440,9 +608,14 @@ fn main() -> opentui::Result<()> {
         let st = state.clone();
         app.on_key_capture(move |cx, key| {
             if key.matches("escape") || key.matches("ctrl+c") {
+                if key.kind == KeyEventKind::Repeat {
+                    cx.stop_propagation();
+                    return;
+                }
                 let now = Instant::now();
+                let may_clear_draft = key.matches("escape");
                 if st.ui.running.get() {
-                    if let Some(reply) = st.ui.approval.borrow_mut().take() {
+                    if let Some((_, reply)) = st.ui.approval.borrow_mut().take() {
                         let _ = reply.send(false);
                     }
                     let already = st.session.borrow().cancel.swap(true, Ordering::Relaxed);
@@ -458,7 +631,6 @@ fn main() -> opentui::Result<()> {
                         cx.quit();
                     } else {
                         st.ui.set_activity(Some("cancelling".into()));
-                        st.detail.set_text(" cancelling — Esc again quits");
                         update_status(&st, now, true);
                         schedule(cx.app(), &st);
                     }
@@ -471,34 +643,71 @@ fn main() -> opentui::Result<()> {
                 {
                     // The turn ended while Esc was in flight; do not quit on it.
                     st.ui.cancel_at.set(None);
+                } else if may_clear_draft
+                    && st.prompt.text().trim().is_empty()
+                    && st.ui.search.borrow().is_some()
+                {
+                    clear_search(&st);
+                    schedule(cx.app(), &st);
+                } else if may_clear_draft && !st.prompt.text().trim().is_empty() {
+                    set_prompt(&st, "");
+                    st.history.borrow_mut().reset();
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
                 } else {
                     check(cx, st.footer.leave());
                     cx.quit();
                 }
+                cx.stop_propagation();
+            } else if key.matches("pageup") {
+                scroll_page(&st, false);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if key.matches("pagedown") {
+                scroll_page(&st, true);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if st.prompt.text().trim().is_empty()
+                && (key.matches("home") || key.matches("ctrl+home"))
+            {
+                scroll_home(&st);
+                schedule(cx.app(), &st);
+                cx.stop_propagation();
+            } else if st.prompt.text().trim().is_empty()
+                && (key.matches("end") || key.matches("ctrl+end"))
+            {
+                scroll_end(&st);
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+l") {
                 st.ui.request_replay();
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+o") {
-                let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+                st.ui.transcript.borrow_mut().toggle_expand();
+                refresh_search(&st);
+                if st.ui.search.borrow().is_some() {
+                    show_search_hit(&st);
+                }
                 st.ui.request_replay();
-                st.detail.set_text(if expanded {
-                    " tool output expanded"
-                } else {
-                    " tool output collapsed"
-                });
+                refresh_detail(&st);
                 schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+p") {
-                if let Some(text) = st.history.borrow_mut().previous(&st.prompt.text()) {
-                    st.prompt.set_text(&text);
+                let previous = st.history.borrow_mut().previous(&st.prompt.text());
+                if let Some(text) = previous {
+                    set_prompt(&st, &text);
                 }
+                refresh_detail(&st);
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+n") {
-                if let Some(text) = st.history.borrow_mut().next() {
-                    st.prompt.set_text(&text);
+                let next = st.history.borrow_mut().next();
+                if let Some(text) = next {
+                    set_prompt(&st, &text);
                 }
+                refresh_detail(&st);
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+g") {
                 st.ui.begin_background();
@@ -514,7 +723,30 @@ fn main() -> opentui::Result<()> {
         let st = state.clone();
         app.on_resize(move |cx, _width, _height| {
             apply_layout(&st);
+            refresh_search(&st);
+            if st.ui.search.borrow().is_some() {
+                show_search_hit(&st);
+            }
             st.ui.defer_replay(Instant::now() + REPLAY_DEBOUNCE);
+            schedule(cx.app(), &st);
+        });
+    }
+
+    // The wheel scrolls the transcript when the pointer is above the footer.
+    {
+        let st = state.clone();
+        app.on_mouse(move |cx, event| {
+            let delta = match event.kind {
+                MouseEventKind::ScrollUp => -3,
+                MouseEventKind::ScrollDown => 3,
+                _ => return,
+            };
+            let (_, height) = st.footer.terminal_size();
+            let top = height.saturating_sub(st.footer.footer_height());
+            if event.y >= top {
+                return;
+            }
+            scroll_lines(&st, delta);
             schedule(cx.app(), &st);
         });
     }
@@ -535,12 +767,19 @@ fn main() -> opentui::Result<()> {
 
 fn start_turn(app: &App, st: &AppState, text: String) {
     st.session.borrow().cancel.store(false, Ordering::Relaxed);
+    st.ui.discard.set(false);
+    *st.ui.search.borrow_mut() = None;
+    let scrolled = !st.ui.scroll_follow.get();
     st.ui.push(Entry::new(EntryKind::User, "", text.clone()));
+    if scrolled {
+        st.ui.reset_scroll();
+        st.ui.request_replay();
+    }
     st.ui.running.set(true);
     st.ui.set_activity(None);
     st.ui.cancel_at.set(None);
     st.ui.last_spinner.set(Instant::now());
-    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    refresh_detail(st);
     spawn_turn(
         st.tx.clone(),
         st.session.borrow().clone(),
@@ -570,9 +809,17 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     while let Ok(message) = st.rx.borrow().try_recv() {
         changed = true;
         match message {
-            UiMsg::Event(event) => apply_event(st, event),
+            UiMsg::Event(event) => {
+                if st.ui.accepts_events() {
+                    apply_event(st, event);
+                }
+            }
             UiMsg::Done(result) => completed = handle_done(st, *result),
             UiMsg::PlanDone(result) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 match result {
@@ -581,26 +828,45 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 }
             }
             UiMsg::Verification(report) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.push(Entry::new(
                     EntryKind::Verification { ok: report.ok },
                     "",
-                    report.render(),
+                    cap_lines(report.render(), 200, "verification output truncated"),
                 ));
             }
             UiMsg::Review(Ok(report)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
-                st.ui
-                    .push(Entry::new(EntryKind::Review, "", report.render()));
+                st.ui.push(Entry::new(
+                    EntryKind::Review,
+                    "",
+                    cap_lines(report.render(), 300, "review truncated"),
+                ));
             }
             UiMsg::Review(Err(e)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.error(format!("review failed: {e}"));
             }
             UiMsg::Compacted(Ok(Some(outcome))) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.notice(format!(
@@ -609,28 +875,43 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
                 ));
             }
             UiMsg::Compacted(Ok(None)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.info("nothing to compact");
             }
             UiMsg::Compacted(Err(e)) => {
+                if st.ui.discard.get() {
+                    st.ui.finish_discard();
+                    continue;
+                }
                 st.ui.running.set(false);
                 st.ui.set_activity(None);
                 st.ui.error(format!("compaction failed: {e}"));
             }
             UiMsg::Approval(request, reply) => {
+                if !st.ui.accepts_events() {
+                    let _ = reply.send(false);
+                    continue;
+                }
+                // The model's turn ended at the tool call, so the approval
+                // notice can end the message instead of waiting behind it.
+                st.ui.transcript.borrow_mut().finalize_stream();
                 st.ui.push(Entry::new(
                     EntryKind::Notice,
                     "",
                     format!(
-                        "approval needed ({}): {}\n  type y or n and press Enter",
-                        request.detail, request.command
+                        "approval needed ({}): {}",
+                        request.detail,
+                        one_line(&request.command)
                     ),
                 ));
-                *st.ui.approval.borrow_mut() = Some(reply);
+                *st.ui.approval.borrow_mut() = Some((request, reply));
                 st.ui.set_activity(Some("awaiting approval".into()));
-                st.detail
-                    .set_text(" approval needed — type y or n and press Enter");
+                refresh_detail(st);
             }
             UiMsg::Entries(entries) => {
                 st.ui.end_background();
@@ -646,7 +927,8 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     }
 
     if completed {
-        if let Some(text) = st.ui.queued.borrow_mut().take() {
+        let queued = st.ui.take_queued();
+        if let Some(text) = queued {
             start_turn(cx.app(), st, text);
             changed = true;
         }
@@ -665,15 +947,36 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
     }
 
     let width = content_width(st);
-    let rows = st.ui.transcript.borrow_mut().flush(width);
-    if !rows.is_empty() {
-        if let Err(error) = write_rows(st, rows) {
-            cx.fail(error);
-            return;
+    if st.ui.scroll_follow.get() {
+        let rows = st.ui.transcript.borrow_mut().flush(width);
+        if !rows.is_empty() {
+            if let Err(error) = write_rows(st, rows) {
+                cx.fail(error);
+                return;
+            }
+            changed = true;
         }
-        changed = true;
+    } else if changed && st.ui.running.get() {
+        // Keep the row count current while the user reads scrollback, without
+        // replaying the transcript or moving the viewport.
+        let rows = st.ui.transcript.borrow_mut().flush(width);
+        if !rows.is_empty() {
+            st.ui
+                .scroll_total
+                .set(st.ui.scroll_total.get().saturating_add(rows.len()));
+            refresh_detail(st);
+        }
     }
     st.ui.dirty.set(false);
+
+    if changed && !st.ui.scroll_follow.get() && !st.ui.running.get() {
+        // The turn ended while the view was scrolled: refresh the row count
+        // without moving the viewport.
+        let total = ensure_rows(st, content_width(st)).len();
+        st.ui.scroll_total.set(total);
+        refresh_search(st);
+        refresh_detail(st);
+    }
 
     if st.ui.pending.get() > 0 && st.ui.pending_until.get().is_some_and(|until| now >= until) {
         // A worker never reported back; stop waiting for it.
@@ -693,15 +996,32 @@ fn pump(cx: &mut Cx<'_>, st: &AppState) {
 }
 
 fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, String>) -> bool {
+    if st.ui.discard.get() {
+        st.ui.finish_discard();
+        if let Some(text) = st.ui.take_queued() {
+            restore_queued(st, text);
+        }
+        refresh_detail(st);
+        st.ui.dirty.set(true);
+        return false;
+    }
     st.ui.running.set(false);
     st.ui.set_activity(None);
     st.ui.transcript.borrow_mut().finalize_stream();
     let completed = match result {
         Ok(outcome) => {
             let usage = outcome.usage;
+            let tools = if outcome.tool_calls > 0 {
+                format!(" · {}", plural(outcome.tool_calls as usize, "tool"))
+            } else {
+                String::new()
+            };
             st.ui.info(format!(
-                "done: {} turn(s), {} tool call(s), {} in / {} out tokens",
-                outcome.turns, outcome.tool_calls, usage.input_tokens, usage.output_tokens
+                "done · {}{} · {} in / {} out",
+                plural(outcome.turns as usize, "turn"),
+                tools,
+                usage.input_tokens,
+                usage.output_tokens
             ));
             match outcome.verified {
                 Some(false) => st
@@ -711,8 +1031,8 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
                 None => {
                     if !outcome.changes.is_empty() {
                         st.ui.notice(format!(
-                            "{} file(s) changed; these changes are unverified",
-                            outcome.changes.len()
+                            "{} changed; unverified",
+                            plural(outcome.changes.len(), "file")
                         ));
                     }
                 }
@@ -722,28 +1042,34 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
                     st.ui.notice(format!("remaining: {issue}"));
                 }
             }
+            if outcome.verified == Some(false)
+                || outcome
+                    .report
+                    .as_ref()
+                    .is_some_and(|report| !report.remaining.is_empty())
+            {
+                reveal_transcript(st);
+            }
             true
         }
         Err(error) => {
             if error == "cancelled" {
-                st.ui.cancel_at.set(Some(Instant::now()));
+                st.ui.cancel_at.set(None);
                 st.ui.notice("cancelled");
             } else {
                 st.ui.error(error);
+                reveal_transcript(st);
             }
             false
         }
     };
     if !completed {
         // A queued prompt was not run; put it back so it is not lost.
-        if let Some(text) = st.ui.queued.borrow_mut().take() {
-            if st.prompt.text().trim().is_empty() {
-                st.prompt.set_text(&text);
-            }
-            st.ui.notice("the queued message is back in the input box");
+        if let Some(text) = st.ui.take_queued() {
+            restore_queued(st, text);
         }
     }
-    st.detail.set_text(detail_for(st.footer.terminal_size().0));
+    refresh_detail(st);
     st.ui.dirty.set(true);
     completed
 }
@@ -752,8 +1078,10 @@ fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>
     match result {
         Ok(resumed) => {
             *st.session.borrow_mut() = resumed.clone();
+            *st.ui.search.borrow_mut() = None;
             let entries = transcript_entries(&resumed);
             st.ui.transcript.borrow_mut().load(entries);
+            st.ui.reset_scroll();
             st.ui.info(format!(
                 "resumed session {} — {}",
                 resumed.id,
@@ -761,8 +1089,7 @@ fn handle_resumed(app: &App, st: &AppState, result: Result<Arc<Session>, String>
             ));
             st.ui.request_replay();
             st.ui.tokens.borrow_mut().0 = usize::MAX;
-            st.ui.kind.borrow_mut().0.clear();
-            st.detail.set_text(detail_for(st.footer.terminal_size().0));
+            refresh_detail(st);
             app.focus(&st.prompt);
         }
         Err(error) => st.ui.error(format!("resume failed: {error}")),
@@ -783,7 +1110,7 @@ fn apply_event(st: &AppState, event: AgentEvent) {
             st.ui
                 .transcript
                 .borrow_mut()
-                .push_tool_start(&name, format!("{name} — {}", truncate_chars(&preview, 100)));
+                .push_tool_start(&name, truncate_chars(&preview, 100));
             st.ui
                 .set_activity(Some(format!("{name} · {}", truncate_chars(&preview, 48))));
         }
@@ -793,11 +1120,10 @@ fn apply_event(st: &AppState, event: AgentEvent) {
             error,
             duration_ms,
         } => {
-            let _ = duration_ms;
             st.ui
                 .transcript
                 .borrow_mut()
-                .finish_tool(&name, output, error);
+                .finish_tool_at(&name, output, error, duration_ms);
             st.ui.set_activity(None);
         }
         AgentEvent::Plan { plan } => {
@@ -858,10 +1184,11 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 "/review — review current changes without modifying files",
                 "/checkpoint [restore] — list or restore agent-generated changes",
                 "/expand — toggle collapsed tool output (Ctrl+O)",
+                "/find <text> — search the conversation · /find next · /find prev",
                 "/clear — clear the transcript view",
                 "/quit — leave (Esc also works)",
-                "keys: Enter send · Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand · Esc cancel",
-                "typing keeps working during a turn; Enter queues one follow-up",
+                "keys: Enter send · Ctrl+J or Shift+Enter newline · Ctrl+P/N history · Ctrl+O expand",
+                "Esc cancels a turn, clears a draft, or quits; typing keeps working during a turn",
             ] {
                 st.ui.info(text.to_string());
             }
@@ -871,7 +1198,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 st.ui
                     .info(format!("current model: {}", st.session.borrow().model_id()));
             } else if st.ui.running.get() {
-                st.ui.error("a turn is running — Esc cancels it before switching models");
+                st.ui
+                    .error("a turn is running — Esc cancels it before switching models");
             } else {
                 let want = rest.trim();
                 match st.config.resolve_model(Some(want)) {
@@ -879,10 +1207,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                         let current = st.session.borrow().clone();
                         current.set_model_id(&resolved.id());
                         current.set_context_window(st.config.context_window_for(&resolved));
-                        st.ui.kind.borrow_mut().0.clear();
                         st.ui.tokens.borrow_mut().0 = usize::MAX;
-                        st.ui
-                            .info(format!("model switched to {}", resolved.id()));
+                        st.ui.info(format!("model switched to {}", resolved.id()));
                         update_status(st, Instant::now(), true);
                     }
                     Err(error) => st.ui.error(format!("model switch failed: {error}")),
@@ -941,7 +1267,8 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
         }
         "/context" => {
             for file in st.session.borrow().context_files.iter() {
-                st.ui.info(format!("{} [{}]", file.path.display(), file.role));
+                st.ui
+                    .info(format!("{} [{}]", file.path.display(), file.role));
             }
         }
         "/status" => {
@@ -949,18 +1276,18 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             let usage = current.usage_snapshot();
             let tokens =
                 harmus_core::compact::history_tokens(&current.messages(), &current.system_prompt);
+            st.ui
+                .info(format!("session {} · {}", current.id, current.model_id()));
             st.ui.info(format!(
-                "session {} · model {} · {} message(s) · {} / {} tokens ({:.0}%) · {} in / {} out",
-                current.id,
-                current.model_id(),
-                current.message_count(),
+                "{} · ctx {} / {} ({:.0}%) · {} in / {} out",
+                plural(current.message_count(), "message"),
                 tokens,
                 current.context_window(),
                 tokens as f64 / current.context_window().max(1) as f64 * 100.0,
                 usage.input_tokens,
                 usage.output_tokens
             ));
-            st.ui.info(format!("transcript: {}", current.path.display()));
+            st.ui.info(format!("transcript {}", current.path.display()));
             if let Some(plan) = current.plan() {
                 st.ui.push(Entry::new(EntryKind::Plan, "", plan.render()));
             }
@@ -1034,6 +1361,10 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
         }
         "/expand" => {
             let expanded = st.ui.transcript.borrow_mut().toggle_expand();
+            refresh_search(st);
+            if st.ui.search.borrow().is_some() {
+                show_search_hit(st);
+            }
             st.ui.request_replay();
             st.ui.notice(if expanded {
                 "tool output expanded"
@@ -1042,44 +1373,434 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             });
             schedule(cx.app(), st);
         }
+        "/find" => {
+            let raw = rest.trim();
+            let (query, literal) = match raw
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+            {
+                Some(text) => (text, true),
+                None => (raw, false),
+            };
+            if query.is_empty() {
+                let search = st.ui.search.borrow();
+                match search.as_ref() {
+                    Some(search) => st.ui.info(format!(
+                        "find \"{}\" · {} of {} · /find next · /find prev · /find clear",
+                        search.query,
+                        search.index + 1,
+                        search.hits.len()
+                    )),
+                    None => st.ui.error("usage: /find <text>"),
+                }
+            } else if !literal && query == "clear" {
+                if st.ui.search.borrow().is_some() {
+                    clear_search(st);
+                } else {
+                    st.ui.error("no active search — /find <text>");
+                }
+            } else if !literal && (query == "next" || query == "prev") {
+                if st.ui.search.borrow().is_some() {
+                    search_step(st, query == "next");
+                } else {
+                    st.ui.error("no active search — /find <text>");
+                }
+            } else {
+                start_search(st, query);
+            }
+            refresh_detail(st);
+            schedule(cx.app(), st);
+        }
         "/clear" => {
-            st.ui.transcript.borrow_mut().clear();
+            let queued = st.ui.take_queued();
+            if st.ui.running.get() {
+                if let Some((_, reply)) = st.ui.approval.borrow_mut().take() {
+                    let _ = reply.send(false);
+                }
+                st.session.borrow().cancel.store(true, Ordering::Relaxed);
+                st.ui.set_activity(Some("cancelling".into()));
+            }
+            st.ui.begin_clear();
+            if let Some(text) = queued {
+                restore_queued(st, text);
+            }
             st.ui.request_replay();
             cx.app().focus(&st.prompt);
+            refresh_detail(st);
             schedule(cx.app(), st);
         }
         other => st.ui.error(format!("unknown command {other}")),
     }
 }
 
-fn apply_layout(st: &AppState) {
-    let (width, height) = st.footer.terminal_size();
-    let (prompt_height, footer_height) = if height >= 12 {
-        (3, FOOTER_HEIGHT)
-    } else if height >= 6 {
-        (2, 6)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FooterLayout {
+    prompt_height: u16,
+    footer_height: u16,
+    show_status: bool,
+    show_detail: bool,
+}
+
+/// Keep two transcript rows down to five terminal rows, and one row at four.
+/// The prompt border accounts for two of the footer rows.
+fn footer_layout(height: u16) -> FooterLayout {
+    if height >= 9 {
+        FooterLayout {
+            prompt_height: 3,
+            footer_height: FOOTER_HEIGHT,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 8 {
+        FooterLayout {
+            prompt_height: 2,
+            footer_height: 6,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 7 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 5,
+            show_status: true,
+            show_detail: true,
+        }
+    } else if height == 6 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 4,
+            show_status: true,
+            show_detail: false,
+        }
+    } else if height >= 4 {
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: 3,
+            show_status: false,
+            show_detail: false,
+        }
     } else {
-        (1, height.max(3))
-    };
-    let _ = st.prompt.height(prompt_height);
-    if st.footer.footer_height() != footer_height {
-        let _ = st.footer.set_footer_height(footer_height);
-    }
-    let idle = !st.ui.running.get()
-        && st.ui.approval.borrow().is_none()
-        && st.ui.queued.borrow().is_none();
-    if idle {
-        st.detail.set_text(detail_for(width));
+        FooterLayout {
+            prompt_height: 1,
+            footer_height: height.max(1),
+            show_status: false,
+            show_detail: false,
+        }
     }
 }
 
-fn detail_for(width: u16) -> &'static str {
-    if width < 30 {
-        " Esc · Ctrl+O"
-    } else if width < 88 {
-        " Esc cancels · Ctrl+O expand"
+/// Cap the composer at eight rows while keeping at least eight terminal rows
+/// for the transcript on taller screens.
+fn prompt_row_limit(height: u16, layout: FooterLayout) -> u16 {
+    height.saturating_sub(8).min(8).max(layout.prompt_height)
+}
+
+fn prompt_row_count(text: &str) -> u16 {
+    text.split('\n').count().max(1) as u16
+}
+
+fn prompt_rows(st: &AppState) -> u16 {
+    prompt_row_count(&st.prompt.text())
+}
+
+/// Puts an unrun queued prompt back in the composer. If the user typed a new
+/// draft while the turn was running, the draft moves to history rather than
+/// being overwritten or dropping the queued prompt.
+fn restore_queued(st: &AppState, text: String) {
+    let draft = st.prompt.text();
+    if draft.trim().is_empty() {
+        set_prompt(st, &text);
+        st.ui.notice("the queued message is back in the input box");
+        return;
+    }
+    st.history.borrow_mut().push(&draft);
+    st.history.borrow_mut().reset();
+    set_prompt(st, &text);
+    st.ui
+        .notice("queued message restored; your draft is in history (Ctrl+P)");
+}
+
+fn set_prompt(st: &AppState, text: impl AsRef<str>) {
+    st.prompt.set_text(text);
+    apply_layout(st);
+}
+
+fn apply_layout(st: &AppState) {
+    let (_width, height) = st.footer.terminal_size();
+    let layout = footer_layout(height);
+    let rows = prompt_rows(st).min(prompt_row_limit(height, layout)).max(1);
+    if st.prompt_rows.replace(rows) != rows {
+        let _ = st.prompt.height(rows);
+    }
+    let _ = st.status.visible(layout.show_status);
+    let _ = st.detail.visible(layout.show_detail);
+    let footer_height = layout.footer_height - (layout.prompt_height - rows);
+    if st.footer.footer_height() != footer_height {
+        let _ = st.footer.set_footer_height(footer_height);
+        st.ui.request_replay();
+    }
+    refresh_detail(st);
+}
+
+fn start_search(st: &AppState, query: &str) {
+    let (saved_follow, saved_top) = {
+        let search = st.ui.search.borrow();
+        search
+            .as_ref()
+            .map(|search| (search.saved_follow, search.saved_top))
+            .unwrap_or_else(|| (st.ui.scroll_follow.get(), st.ui.scroll_top.get()))
+    };
+    let results = st.ui.transcript.borrow().search(query, content_width(st));
+    if results.hits.is_empty() {
+        *st.ui.search.borrow_mut() = None;
+        if !st.ui.scroll_follow.get() {
+            st.ui.scroll_follow.set(true);
+            st.ui.request_replay();
+        }
+        st.ui.notice(format!("no matches for \"{query}\""));
+        return;
+    }
+    *st.ui.search.borrow_mut() = Some(SearchState {
+        query: query.to_string(),
+        hits: results.hits,
+        index: 0,
+        truncated: results.truncated,
+        saved_follow,
+        saved_top,
+        revision: st.ui.transcript.borrow().revision(),
+        width: content_width(st),
+    });
+    show_search_hit(st);
+}
+
+fn search_step(st: &AppState, forward: bool) {
+    refresh_search(st);
+    let Some(mut search) = st.ui.take_search() else {
+        st.ui.error("no active search — /find <text>");
+        return;
+    };
+    let count = search.hits.len();
+    if count == 0 {
+        *st.ui.search.borrow_mut() = Some(search);
+        return;
+    }
+    search.index = if forward {
+        (search.index + 1) % count
     } else {
-        DEFAULT_DETAIL
+        (search.index + count - 1) % count
+    };
+    *st.ui.search.borrow_mut() = Some(search);
+    show_search_hit(st);
+}
+
+fn show_search_hit(st: &AppState) {
+    let row = {
+        let search = st.ui.search.borrow();
+        let Some(search) = search.as_ref() else {
+            return;
+        };
+        let Some(hit) = search.hits.get(search.index) else {
+            return;
+        };
+        hit.row
+    };
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    let max_top = total.saturating_sub(visible);
+    let top = row.saturating_sub(visible / 2).min(max_top);
+    st.ui.scroll_follow.set(false);
+    st.ui.scroll_top.set(top);
+    st.ui.scroll_total.set(total);
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn refresh_search(st: &AppState) {
+    let Some(mut search) = st.ui.take_search() else {
+        return;
+    };
+    let width = content_width(st);
+    let revision = st.ui.transcript.borrow().revision();
+    if search.revision == revision && search.width == width {
+        *st.ui.search.borrow_mut() = Some(search);
+        return;
+    }
+    let results = st.ui.transcript.borrow().search(&search.query, width);
+    if results.hits.is_empty() {
+        st.ui.scroll_follow.set(search.saved_follow);
+        st.ui.scroll_top.set(search.saved_top);
+        st.ui.scroll_total.set(0);
+        st.ui.request_replay();
+        return;
+    }
+    search.index = search.index.min(results.hits.len() - 1);
+    search.hits = results.hits;
+    search.truncated = results.truncated;
+    search.revision = revision;
+    search.width = width;
+    *st.ui.search.borrow_mut() = Some(search);
+}
+
+fn clear_search(st: &AppState) {
+    let Some(search) = st.ui.take_search() else {
+        return;
+    };
+    st.ui.scroll_follow.set(search.saved_follow);
+    st.ui.scroll_top.set(search.saved_top);
+    st.ui.scroll_total.set(0);
+    st.ui.request_replay();
+    st.ui.notice("search cleared");
+    refresh_detail(st);
+}
+
+fn search_detail(st: &AppState, width: u16) -> Option<String> {
+    let search = st.ui.search.borrow();
+    let search = search.as_ref()?;
+    let hit = search.hits.get(search.index)?;
+    if st.ui.running.get() {
+        let room = width.saturating_sub(30) as usize;
+        Some(format!(
+            " find \"{}\" · {}/{} · {}",
+            search.query,
+            search.index + 1,
+            search.hits.len(),
+            truncate_chars(&one_line(&hit.text), room.max(8))
+        ))
+    } else {
+        let more = if search.truncated { "+" } else { "" };
+        Some(format!(
+            " find \"{}\" · {}/{}{} · /find next · /find prev · /find clear",
+            search.query,
+            search.index + 1,
+            search.hits.len(),
+            more
+        ))
+    }
+}
+
+fn scroll_percent(st: &AppState) -> Option<usize> {
+    if st.ui.scroll_follow.get() {
+        return None;
+    }
+    let total = st.ui.scroll_total.get();
+    if total == 0 {
+        return None;
+    }
+    let visible = visible_rows(st);
+    if visible == 0 || total <= visible {
+        return None;
+    }
+    let top = st.ui.scroll_top.get().min(total);
+    let end = (top + visible).min(total);
+    Some(end.saturating_mul(100) / total)
+}
+
+fn scroll_detail(st: &AppState, width: u16) -> Option<String> {
+    if st.ui.scroll_follow.get() {
+        return None;
+    }
+    let total = st.ui.scroll_total.get();
+    if total == 0 {
+        return None;
+    }
+    let visible = visible_rows(st);
+    if visible == 0 || total <= visible {
+        return None;
+    }
+    let top = st.ui.scroll_top.get().min(total);
+    let end = (top + visible).min(total);
+    let percent = end.saturating_mul(100) / total;
+    if width < 56 {
+        Some(format!(" ↑ {percent}% · PgUp/PgDn · End"))
+    } else {
+        Some(format!(
+            " rows {}-{} of {} · PgUp/PgDn · Home/End",
+            top + 1,
+            end.max(top + 1),
+            total
+        ))
+    }
+}
+
+/// Keeps the footer hint in step with the turn, the approval prompt, and the
+/// draft. A hint that names a key the current state ignores is worse than no
+/// hint at all.
+fn refresh_detail(st: &AppState) {
+    let width = st.footer.terminal_size().0;
+    let approval = st.ui.approval.borrow().clone();
+    let queued = st.ui.queued.borrow().clone();
+    let text = if let Some((request, _)) = approval {
+        let command = one_line(&request.command);
+        let queued = if queued.is_some() { " · queued" } else { "" };
+        if width < 34 {
+            " y/n · Esc cancels".to_string()
+        } else if width < 56 {
+            format!(
+                " y/n: {} · Esc cancels{queued}",
+                truncate_chars(&command, (width as usize).saturating_sub(29 + queued.len()))
+            )
+        } else {
+            format!(
+                " approval: {} — y/n + Enter{queued} · Esc cancels",
+                truncate_chars(&command, (width as usize).saturating_sub(40 + queued.len()))
+            )
+        }
+    } else if st.ui.running.get() {
+        if st.ui.activity.borrow().as_deref() == Some("cancelling") {
+            " cancelling — Esc again quits".to_string()
+        } else if let Some(text) = queued {
+            if width < 34 {
+                " queued · Esc".to_string()
+            } else if width < 56 {
+                " queued · Esc cancels".to_string()
+            } else {
+                format!(
+                    " queued: {} · Esc cancels",
+                    truncate_chars(&one_line(&text), width.saturating_sub(24) as usize)
+                )
+            }
+        } else if let Some(text) = search_detail(st, width) {
+            text
+        } else if let Some(mut text) = scroll_detail(st, width) {
+            if !st.prompt.text().trim().is_empty() {
+                text.push_str(" · Enter queues");
+            }
+            text
+        } else if width < 34 {
+            " Esc cancels".to_string()
+        } else if width < 56 {
+            " typing works · Esc cancels".to_string()
+        } else {
+            RUNNING_DETAIL.to_string()
+        }
+    } else if !st.prompt.text().trim().is_empty() {
+        let scroll = scroll_percent(st)
+            .map(|percent| format!(" · ↑ {percent}%"))
+            .unwrap_or_default();
+        if width < 34 {
+            " Enter sends · Esc".to_string()
+        } else if width < 56 {
+            format!(" Enter sends · Ctrl+J · Esc clears{scroll}")
+        } else {
+            format!("{DRAFT_DETAIL}{scroll}")
+        }
+    } else if let Some(text) = search_detail(st, width) {
+        text
+    } else if let Some(text) = scroll_detail(st, width) {
+        text
+    } else if width < 34 {
+        IDLE_DETAIL_TINY.to_string()
+    } else if width < 56 {
+        IDLE_DETAIL_COMPACT.to_string()
+    } else if width < 88 {
+        IDLE_DETAIL_NARROW.to_string()
+    } else {
+        IDLE_DETAIL.to_string()
+    };
+    let text = truncate_chars(&text, content_width(st));
+    if st.detail.text() != text {
+        st.detail.set_text(text);
     }
 }
 
@@ -1087,11 +1808,93 @@ fn content_width(st: &AppState) -> usize {
     st.footer.terminal_size().0.saturating_sub(2).max(16) as usize
 }
 
+fn visible_rows(st: &AppState) -> usize {
+    if st.footer.is_split() {
+        st.footer
+            .terminal_size()
+            .1
+            .saturating_sub(st.footer.footer_height()) as usize
+    } else {
+        0
+    }
+}
+
+fn ensure_rows(st: &AppState, width: usize) -> Rc<Vec<StyledLine>> {
+    let revision = st.ui.transcript.borrow().revision();
+    if let Some(cache) = st.ui.rows_cache.borrow().as_ref() {
+        if cache.width == width && cache.revision == revision {
+            return Rc::clone(&cache.rows);
+        }
+    }
+    let rows = Rc::new(st.ui.transcript.borrow_mut().replay(width));
+    *st.ui.rows_cache.borrow_mut() = Some(RowCache {
+        width,
+        revision,
+        rows: Rc::clone(&rows),
+    });
+    rows
+}
+
 fn replay(st: &AppState) -> opentui::Result<()> {
+    let width = content_width(st);
+    let old_total = st.ui.scroll_total.get();
+    let old_top = st.ui.scroll_top.get();
+    let rows = ensure_rows(st, width);
+    let visible = visible_rows(st);
+    let total = rows.len();
+    let follow = st.ui.scroll_follow.get();
+    let top = if follow {
+        total.saturating_sub(visible)
+    } else {
+        old_top
+            .saturating_mul(total)
+            .checked_div(old_total)
+            .unwrap_or(old_top)
+    };
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_top.set(top.min(total.saturating_sub(visible)));
+    write_viewport(st, &rows, follow, visible)
+}
+
+fn write_viewport(
+    st: &AppState,
+    rows: &[StyledLine],
+    follow: bool,
+    visible: usize,
+) -> opentui::Result<()> {
+    if visible == 0 {
+        return Ok(());
+    }
+    let total = rows.len();
+    let max_top = total.saturating_sub(visible);
+    let top = if follow {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let mut window = Vec::with_capacity(visible);
+    if total < visible {
+        let padding = visible - total;
+        if follow {
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+            window.extend(rows.iter().cloned());
+        } else {
+            window.extend(rows.iter().cloned());
+            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
+        }
+    } else {
+        window.extend(rows[top..top + visible].iter().cloned());
+    }
+    if let Some(search) = st.ui.search.borrow().as_ref() {
+        for line in &mut window {
+            *line = line.highlight(&search.query);
+        }
+    }
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_top.set(top);
     // Best effort: before the terminal is writable there is nothing to clear.
     let _ = st.footer.reset_for_replay(true);
-    let rows = st.ui.transcript.borrow_mut().replay(content_width(st));
-    if rows.is_empty() {
+    if window.is_empty() {
         // The reset cleared the screen. A zero-row snapshot asks the footer to
         // paint again; without it an empty transcript would stay blank.
         let view = View::new(st.scrollback.app());
@@ -1102,21 +1905,129 @@ fn replay(st: &AppState) -> opentui::Result<()> {
         let snapshot = st.scrollback.snapshot(&view, options)?;
         st.footer.write(snapshot)
     } else {
-        write_rows(st, rows)
+        write_rows(st, window)
     }
+}
+
+/// A failed turn or an unverified result needs to be seen even if the user was
+/// reading scrollback while it ran.
+fn reveal_transcript(st: &AppState) {
+    if !st.ui.scroll_follow.get() {
+        st.ui.scroll_follow.set(true);
+        st.ui.request_replay();
+    }
+}
+
+fn scroll_page(st: &AppState, down: bool) {
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    let max_top = total - visible;
+    let current = if st.ui.scroll_follow.get() {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let next = if down {
+        (current + visible).min(max_top)
+    } else {
+        current.saturating_sub(visible)
+    };
+    let follow = down && next >= max_top;
+    st.ui.scroll_follow.set(follow);
+    st.ui.scroll_top.set(if follow { max_top } else { next });
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_lines(st: &AppState, delta: isize) {
+    let rows = ensure_rows(st, content_width(st));
+    let visible = visible_rows(st);
+    let total = rows.len();
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    let max_top = total - visible;
+    let current = if st.ui.scroll_follow.get() {
+        max_top
+    } else {
+        st.ui.scroll_top.get().min(max_top)
+    };
+    let next = (current as isize + delta).clamp(0, max_top as isize) as usize;
+    let follow = delta > 0 && next >= max_top;
+    st.ui.scroll_follow.set(follow);
+    st.ui.scroll_top.set(if follow { max_top } else { next });
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_home(st: &AppState) {
+    let rows = ensure_rows(st, content_width(st));
+    let total = rows.len();
+    let visible = visible_rows(st);
+    st.ui.scroll_total.set(total);
+    if visible == 0 || total <= visible {
+        st.ui.scroll_follow.set(true);
+        st.ui.scroll_top.set(0);
+        refresh_detail(st);
+        return;
+    }
+    st.ui.scroll_follow.set(false);
+    st.ui.scroll_top.set(0);
+    st.ui.request_replay();
+    refresh_detail(st);
+}
+
+fn scroll_end(st: &AppState) {
+    let rows = ensure_rows(st, content_width(st));
+    let total = rows.len();
+    let visible = visible_rows(st);
+    st.ui.scroll_total.set(total);
+    st.ui.scroll_follow.set(true);
+    st.ui.scroll_top.set(total.saturating_sub(visible));
+    st.ui.request_replay();
+    refresh_detail(st);
 }
 
 fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let visible = visible_rows(st);
+    if visible == 0 {
+        return Ok(());
+    }
+    // A one-row scrollback cannot absorb a multi-row write; keep the newest
+    // row visible and let replay supply history when the user scrolls.
+    let rows = if visible == 1 {
+        vec![rows.last().cloned().expect("rows is not empty")]
+    } else {
+        rows
+    };
     for batch in rows.chunks(MAX_BATCH_ROWS) {
         let view = View::new(st.scrollback.app()).direction(FlexDirection::Column);
         for line in batch {
             let row = styled_row(st.scrollback.app(), line, &st.theme);
             view.child(&row);
         }
-        let snapshot = st.scrollback.snapshot(&view, SnapshotOptions::default())?;
+        let snapshot = st.scrollback.snapshot(
+            &view,
+            SnapshotOptions {
+                trailing_newline: false,
+                ..SnapshotOptions::default()
+            },
+        )?;
         st.footer.write(snapshot)?;
     }
     Ok(())
@@ -1124,7 +2035,8 @@ fn write_rows(st: &AppState, rows: Vec<StyledLine>) -> opentui::Result<()> {
 
 fn update_status(st: &AppState, now: Instant, force: bool) {
     let current = st.session.borrow().clone();
-    let running = st.ui.running.get();
+    let waiting = st.ui.approval.borrow().is_some();
+    let running = st.ui.running.get() || waiting;
     // Token counts walk the whole history. Do that only between turns: during
     // a turn the count cannot change until the reply lands anyway.
     if !running {
@@ -1141,25 +2053,16 @@ fn update_status(st: &AppState, now: Instant, force: bool) {
     let tokens = st.ui.tokens.borrow().1;
 
     let model = current.model_id();
-    let kind = {
-        let mut cache = st.ui.kind.borrow_mut();
-        if cache.0 != model {
-            let kind = st
-                .config
-                .resolve_model(Some(&model))
-                .map(|resolved| format!("{:?}", resolved.kind()).to_lowercase())
-                .unwrap_or_else(|_| "api".to_string());
-            *cache = (model.clone(), kind);
-        }
-        cache.1.clone()
-    };
     let plan = current.plan().map(|plan| plan.summary_line());
     let usage = current.usage_snapshot();
-    let activity = st.ui.activity.borrow().clone();
+    let activity = if waiting {
+        Some("awaiting approval".to_string())
+    } else {
+        st.ui.activity.borrow().clone()
+    };
     let spinner = SPINNER[st.ui.spinner.get() % SPINNER.len()];
     let line = status_line(&StatusInfo {
         model: &model,
-        provider_kind: &kind,
         context_percent: tokens as f64 / current.context_window().max(1) as f64 * 100.0,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
@@ -1167,13 +2070,13 @@ fn update_status(st: &AppState, now: Instant, force: bool) {
         spinner,
         activity: activity.as_deref(),
         plan: plan.as_deref(),
-        session: Some(&current.id),
     });
     let line = truncate_chars(&line, content_width(st));
     if st.ui.last_status.borrow().as_str() != line {
         st.status.set_text(line.clone());
         *st.ui.last_status.borrow_mut() = line;
     }
+    refresh_detail(st);
 }
 
 fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
@@ -1183,7 +2086,9 @@ fn style_color(theme: &Theme, key: StyleKey) -> (Color, bool, bool) {
         StyleKey::Accent => (theme.accent, false, false),
         StyleKey::Success => (theme.success, false, false),
         StyleKey::Error => (theme.error, false, false),
-        StyleKey::Code => (theme.warning, false, false),
+        StyleKey::String => (theme.warning, false, false),
+        StyleKey::SearchMatch => (theme.warning, true, false),
+        StyleKey::Code => (theme.focus, false, false),
         StyleKey::CodeBlock => (theme.foreground, false, false),
         StyleKey::Bold => (theme.foreground, true, false),
         StyleKey::Italic => (theme.foreground, false, true),
@@ -1229,7 +2134,7 @@ fn transcript_entries(session: &Session) -> Vec<Entry> {
                     let preview = harmus_core::tools::input_preview(&name, &input);
                     entries.push(Entry::tool(
                         name.clone(),
-                        format!("{name} — {}", truncate_chars(&preview, 100)),
+                        truncate_chars(&preview, 100),
                         "",
                         false,
                         false,
@@ -1473,7 +2378,11 @@ fn spawn_diff(tx: mpsc::Sender<UiMsg>, session: Arc<Session>, only: Option<Strin
         let entries = if diff.trim().is_empty() {
             vec![Entry::new(EntryKind::Info, "", "no changes to show")]
         } else {
-            vec![Entry::new(EntryKind::Diff, "", diff)]
+            vec![Entry::new(
+                EntryKind::Diff,
+                "",
+                cap_lines(diff, 400, "diff truncated; /diff <path> for one file"),
+            )]
         };
         let _ = tx.send(UiMsg::Entries(entries));
     });
@@ -1485,21 +2394,41 @@ fn spawn_sessions(tx: mpsc::Sender<UiMsg>, root: PathBuf) {
         let sessions = session::list_sessions(&root);
         if sessions.is_empty() {
             entries.push(Entry::new(EntryKind::Info, "", "no saved sessions"));
+        } else {
+            entries.push(Entry::new(
+                EntryKind::Info,
+                "",
+                "recent sessions · /resume <id> to continue",
+            ));
         }
         for summary in sessions.iter().take(12) {
+            let name = summary
+                .name
+                .clone()
+                .unwrap_or_else(|| summary.model.clone());
+            let preview = truncate_chars(&one_line(&summary.preview), 50);
+            let preview = if preview.is_empty() {
+                String::new()
+            } else {
+                format!(" · {preview}")
+            };
             entries.push(Entry::new(
                 EntryKind::Info,
                 "",
                 format!(
-                    "{} · {} · {} msgs · {}",
+                    "{} · {} · {}{}",
                     summary.id,
-                    summary
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| summary.model.clone()),
-                    summary.message_count,
-                    summary.preview
+                    name,
+                    plural(summary.message_count, "message"),
+                    preview
                 ),
+            ));
+        }
+        if sessions.len() > 12 {
+            entries.push(Entry::new(
+                EntryKind::Info,
+                "",
+                format!("… {}", plural(sessions.len() - 12, "older session")),
             ));
         }
         let _ = tx.send(UiMsg::Entries(entries));
@@ -1577,6 +2506,43 @@ fn spawn_resume(tx: mpsc::Sender<UiMsg>, config: Config, cwd: PathBuf, id: Strin
     });
 }
 
+/// Places the cursor on the last row before the app starts. OpenTUI seeds the
+/// split footer at the cursor row, so starting anywhere above the bottom
+/// leaves the footer floating with dead rows below it.
+fn pin_footer_to_bottom() {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdout().is_terminal() {
+        return;
+    }
+    if let Ok((_, rows)) = opentui::term::size() {
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[{rows};1H");
+        let _ = out.flush();
+    }
+}
+
+fn cap_lines(text: String, max: usize, note: &str) -> String {
+    let mut lines = text.lines();
+    let head: Vec<&str> = lines.by_ref().take(max).collect();
+    if lines.next().is_some() {
+        format!("{}\n… {note}", head.join("\n"))
+    } else {
+        text
+    }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("{count} {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -1588,5 +2554,172 @@ fn truncate_chars(s: &str, max: usize) -> String {
 fn check(cx: &mut Cx<'_>, result: opentui::Result<()>) {
     if let Err(error) = result {
         cx.fail(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seeded_ui() -> Ui {
+        let ui = Ui::new();
+        {
+            let mut transcript = ui.transcript.borrow_mut();
+            transcript.push(Entry::new(EntryKind::Info, "", "banner"));
+            transcript.mark_header();
+            transcript.push(Entry::new(EntryKind::User, "", "hello"));
+        }
+        ui
+    }
+
+    #[test]
+    fn queue_prompt_keeps_the_first_message() {
+        let ui = Ui::new();
+        assert!(ui.queue_prompt("first".into()));
+        assert!(!ui.queue_prompt("second".into()));
+        assert_eq!(ui.take_queued().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn taking_a_search_releases_the_borrow() {
+        let ui = Ui::new();
+        *ui.search.borrow_mut() = Some(SearchState {
+            query: "term".into(),
+            hits: Vec::new(),
+            index: 0,
+            truncated: false,
+            saved_follow: true,
+            saved_top: 0,
+            revision: 0,
+            width: 80,
+        });
+        assert_eq!(
+            ui.take_search().map(|search| search.query),
+            Some("term".into())
+        );
+        assert!(ui.search.try_borrow().is_ok());
+        assert!(ui.take_search().is_none());
+    }
+
+    #[test]
+    fn taking_a_queued_prompt_releases_the_borrow() {
+        let ui = Ui::new();
+        *ui.queued.borrow_mut() = Some("next".into());
+        assert_eq!(ui.take_queued().as_deref(), Some("next"));
+        assert!(ui.queued.try_borrow().is_ok());
+        assert_eq!(ui.take_queued(), None);
+    }
+
+    #[test]
+    fn prompt_row_limit_grows_with_the_terminal() {
+        for height in [4, 8, 9, 12, 24, 40] {
+            let limit = prompt_row_limit(height, footer_layout(height));
+            assert!(limit >= footer_layout(height).prompt_height);
+            assert!(limit <= 8);
+            assert!(
+                height.saturating_sub(limit) >= 8 || limit == footer_layout(height).prompt_height
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_rows_count_logical_lines() {
+        assert_eq!(prompt_row_count(""), 1);
+        assert_eq!(prompt_row_count("one"), 1);
+        assert_eq!(prompt_row_count("one\ntwo"), 2);
+        assert_eq!(prompt_row_count("one\n"), 2);
+        assert_eq!(prompt_row_count("one\ntwo\nthree\nfour"), 4);
+    }
+
+    #[test]
+    fn tiny_layouts_keep_a_transcript_row_where_possible() {
+        for height in 4..=24 {
+            let layout = footer_layout(height);
+            assert!(
+                layout.footer_height < height,
+                "height {height} left no transcript row: {layout:?}"
+            );
+        }
+        for height in 5..=24 {
+            let layout = footer_layout(height);
+            assert!(
+                height - layout.footer_height >= 2,
+                "height {height} left only one transcript row: {layout:?}"
+            );
+        }
+        assert_eq!(
+            footer_layout(8),
+            FooterLayout {
+                prompt_height: 2,
+                footer_height: 6,
+                show_status: true,
+                show_detail: true,
+            }
+        );
+        assert_eq!(
+            footer_layout(7),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 5,
+                show_status: true,
+                show_detail: true,
+            }
+        );
+        assert_eq!(
+            footer_layout(6),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 4,
+                show_status: true,
+                show_detail: false,
+            }
+        );
+        assert_eq!(
+            footer_layout(5),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 3,
+                show_status: false,
+                show_detail: false,
+            }
+        );
+        assert_eq!(
+            footer_layout(4),
+            FooterLayout {
+                prompt_height: 1,
+                footer_height: 3,
+                show_status: false,
+                show_detail: false,
+            }
+        );
+        assert_eq!(footer_layout(3).footer_height, 3);
+        assert_eq!(footer_layout(2).footer_height, 2);
+        assert_eq!(footer_layout(1).footer_height, 1);
+    }
+
+    #[test]
+    fn clear_during_a_turn_discards_late_events() {
+        let ui = seeded_ui();
+        ui.running.set(true);
+
+        assert!(ui.begin_clear());
+        assert!(ui.discard.get());
+        assert!(!ui.accepts_events());
+        assert_eq!(ui.transcript.borrow().len(), 1, "only the banner survives");
+
+        ui.finish_discard();
+        assert!(!ui.discard.get());
+        assert!(!ui.running.get());
+        assert!(ui.accepts_events());
+    }
+
+    #[test]
+    fn clear_while_idle_keeps_live_events() {
+        let ui = seeded_ui();
+
+        assert!(!ui.begin_clear());
+        assert!(!ui.discard.get());
+        assert!(ui.accepts_events());
+        assert_eq!(ui.transcript.borrow().len(), 1);
     }
 }

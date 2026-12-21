@@ -124,7 +124,8 @@ impl FinalReport {
         let failed_commands = commands.iter().filter(|c| !c.ok).count();
         if failed_commands > 0 {
             remaining.push(format!(
-                "{failed_commands} command(s) failed; review their output before relying on the result"
+                "{} failed; review their output before relying on the result",
+                crate::util::plural(failed_commands, "command")
             ));
         }
 
@@ -156,8 +157,11 @@ impl FinalReport {
         let mut out = String::new();
         out.push_str(&format!("Task: {}\n", self.goal.trim()));
         out.push_str(&format!(
-            "Execution: {} turn(s), {} tool call(s), {} in / {} out tokens\n",
-            self.turns, self.tool_calls, self.usage.input_tokens, self.usage.output_tokens
+            "Execution: {}, {}, {} in / {} out tokens\n",
+            crate::util::plural(self.turns as usize, "turn"),
+            crate::util::plural(self.tool_calls as usize, "tool call"),
+            self.usage.input_tokens,
+            self.usage.output_tokens
         ));
 
         if self.files.is_empty() {

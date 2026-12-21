@@ -10,6 +10,8 @@ pub enum StyleKey {
     Accent,
     Success,
     Error,
+    String,
+    SearchMatch,
     Code,
     CodeBlock,
     Bold,
@@ -39,9 +41,46 @@ pub struct StyledLine {
 }
 
 impl StyledLine {
-    #[cfg(test)]
     pub fn text(&self) -> String {
         self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.spans.iter().map(|s| s.text.chars().count()).sum()
+    }
+
+    /// Marks every occurrence of `query`, case-insensitively, for display.
+    pub fn highlight(&self, query: &str) -> StyledLine {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return self.clone();
+        }
+        let mut out = StyledLine::default();
+        for span in &self.spans {
+            let lower = span.text.to_lowercase();
+            // Lowercasing can change byte length; only index when the bytes
+            // line up so a highlight can never split a UTF-8 character.
+            if lower.len() != span.text.len() {
+                out.push(span.text.clone(), span.style);
+                continue;
+            }
+            let mut start = 0;
+            while let Some(found) = lower[start..].find(&needle) {
+                let begin = start + found;
+                let end = begin + needle.len();
+                if let Some(piece) = span.text.get(start..begin) {
+                    out.push(piece, span.style);
+                }
+                if let Some(piece) = span.text.get(begin..end) {
+                    out.push(piece, StyleKey::SearchMatch);
+                }
+                start = end;
+            }
+            if let Some(tail) = span.text.get(start..) {
+                out.push(tail, span.style);
+            }
+        }
+        out
     }
 
     /// A line holding one run.
@@ -87,6 +126,7 @@ impl StyledLine {
 pub struct MarkdownRenderer {
     in_code: bool,
     lang: String,
+    block_comment: bool,
 }
 
 impl MarkdownRenderer {
@@ -97,11 +137,13 @@ impl MarkdownRenderer {
         if trimmed.starts_with("```") {
             if self.in_code {
                 self.in_code = false;
+                self.block_comment = false;
                 let mut closing = StyledLine::default();
                 closing.push("└", StyleKey::Muted);
                 return closing;
             }
             self.in_code = true;
+            self.block_comment = false;
             self.lang = trimmed.trim_start_matches("```").trim().to_lowercase();
             let mut opening = StyledLine::default();
             opening.push("┌ ", StyleKey::Muted);
@@ -118,7 +160,7 @@ impl MarkdownRenderer {
         if self.in_code {
             let mut styled = StyledLine::default();
             styled.push("│ ", StyleKey::Muted);
-            for span in highlight_code(line, &self.lang) {
+            for span in highlight_code_state(line, &self.lang, &mut self.block_comment) {
                 styled.push(span.text, span.style);
             }
             return styled;
@@ -193,9 +235,11 @@ pub fn render_markdown(text: &str) -> Vec<StyledLine> {
 }
 
 /// The end of the longest prefix of `text[written..]` that is safe to commit
-/// to the scrollback. Complete lines are always safe. A long line without a
-/// newline is split at a word boundary so streaming stays visible, but only
-/// when the split leaves inline markup balanced.
+/// to the scrollback. Complete lines are always safe. A long plain paragraph
+/// is split at a word boundary so streaming stays visible, but only when the
+/// split leaves inline markup balanced. Structural lines (lists, headings,
+/// quotes, fences, tables) wait for their newline: splitting them would turn
+/// one bullet or code line into several unrelated markdown lines.
 pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
     let written = written.min(text.len());
     if written >= text.len() {
@@ -204,7 +248,11 @@ pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
     if let Some(newline) = text[written..].find('\n') {
         return written + newline + 1;
     }
-    let width = width.max(16);
+    let line_start = text[..written].rfind('\n').map_or(0, |at| at + 1);
+    if structural_prefix(&text[line_start..]) {
+        return written;
+    }
+    let width = width.saturating_sub(2).max(16);
     let pending = &text[written..];
     let chars: Vec<(usize, char)> = pending.char_indices().collect();
     if chars.len() < width {
@@ -224,6 +272,128 @@ pub fn settle_boundary(text: &str, written: usize, width: usize) -> usize {
         return written;
     }
     written + cut_byte
+}
+
+/// Markdown lines whose continuation must not be re-parsed as a new line.
+fn structural_prefix(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent >= 4 {
+        return true;
+    }
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    let numbered = {
+        let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+        digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") "))
+    };
+    trimmed.starts_with("```")
+        || (hashes > 0 && trimmed[hashes..].starts_with(' '))
+        || trimmed.starts_with("> ")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+        || trimmed.starts_with("+ ")
+        || trimmed.starts_with('|')
+        || trimmed.starts_with("---")
+        || trimmed.starts_with("***")
+        || numbered
+}
+
+/// Wraps one rendered row to `max` cells, repeating its prefix as a hanging
+/// indent. The scrollback cannot reflow rows the way a terminal reflows soft
+/// wraps, so wrapping here keeps continuation lines aligned under the text.
+pub fn wrap_line(line: StyledLine, max: usize) -> Vec<StyledLine> {
+    let max = max.max(8);
+    if line.char_count() <= max {
+        return vec![line];
+    }
+    let chars: Vec<(char, StyleKey)> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.text.chars().map(move |c| (c, span.style)))
+        .collect();
+    let indent = hanging_indent(&chars).min(max / 2);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut first = true;
+    while start < chars.len() {
+        if !first {
+            while start < chars.len() && chars[start].0 == ' ' {
+                start += 1;
+            }
+            if start >= chars.len() {
+                break;
+            }
+        }
+        let limit = if first {
+            max
+        } else {
+            max.saturating_sub(indent).max(8)
+        };
+        let mut end = (start + limit).min(chars.len());
+        if end < chars.len() {
+            if let Some(space) = (start..end).rev().find(|&at| chars[at].0 == ' ') {
+                if space > start {
+                    end = space;
+                }
+            }
+        }
+        while end > start && chars[end - 1].0 == ' ' {
+            end -= 1;
+        }
+        if end <= start {
+            end = (start + limit).min(chars.len());
+        }
+        let mut row = StyledLine::default();
+        if !first {
+            row.push(" ".repeat(indent), StyleKey::Muted);
+        }
+        for &(c, style) in &chars[start..end] {
+            row.push(c.to_string(), style);
+        }
+        rows.push(row);
+        start = end;
+        while start < chars.len() && chars[start].0 == ' ' {
+            start += 1;
+        }
+        first = false;
+    }
+    if rows.is_empty() {
+        vec![line]
+    } else {
+        rows
+    }
+}
+
+fn hanging_indent(chars: &[(char, StyleKey)]) -> usize {
+    let mut pos = chars.iter().take_while(|(c, _)| *c == ' ').count();
+    let mut indent = pos;
+    loop {
+        let rest: String = chars[pos..].iter().take(8).map(|(c, _)| *c).collect();
+        let marker = if rest.starts_with(['+', '-', '@']) {
+            1
+        } else if [
+            "• ", "▸ ", "│ ", "┌ ", "└ ", "· ", "✗ ", "● ", "◌ ", "‹ ", "› ", "✓ ",
+        ]
+        .iter()
+        .any(|prefix| rest.starts_with(prefix))
+        {
+            2
+        } else {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && (rest[digits..].starts_with(". ") || rest[digits..].starts_with(") "))
+            {
+                digits + 2
+            } else {
+                break;
+            }
+        };
+        indent += marker;
+        pos += marker;
+        if pos >= chars.len() {
+            break;
+        }
+    }
+    indent
 }
 
 fn inline_balanced(text: &str) -> bool {
@@ -357,89 +527,249 @@ fn find_pair(chars: &[char], start: usize, first: char, second: char) -> Option<
     None
 }
 
-const KEYWORDS: &[&str] = &[
-    "fn",
-    "let",
-    "mut",
-    "pub",
-    "use",
-    "mod",
-    "struct",
-    "enum",
-    "impl",
-    "trait",
-    "match",
-    "if",
-    "else",
-    "for",
-    "while",
-    "loop",
-    "return",
-    "async",
-    "await",
-    "const",
-    "static",
-    "type",
-    "where",
-    "self",
-    "function",
-    "class",
-    "interface",
-    "export",
-    "import",
-    "from",
-    "default",
-    "extends",
-    "new",
-    "this",
-    "var",
-    "def",
-    "lambda",
-    "pass",
-    "raise",
-    "try",
-    "except",
-    "with",
-    "as",
-    "in",
-    "not",
-    "and",
-    "or",
-    "func",
-    "package",
-    "range",
-    "defer",
-    "go",
-    "chan",
-    "select",
-    "map",
-    "switch",
-    "case",
-    "break",
-    "continue",
-    "true",
-    "false",
-    "null",
-    "nil",
-    "None",
-    "True",
-    "False",
-    "void",
-    "int",
-    "string",
-    "bool",
-];
+/// Languages with a tokenizer. Unknown fences fall back to plain code.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeLang {
+    Plain,
+    Rust,
+    Python,
+    JavaScript,
+    Shell,
+    Json,
+    Toml,
+    Yaml,
+    Sql,
+    CLike,
+    Ruby,
+    Lua,
+    Css,
+    Diff,
+}
 
-/// Lightweight syntax highlighting for fenced code.
+impl CodeLang {
+    fn of(lang: &str) -> CodeLang {
+        let lang = lang.trim().to_ascii_lowercase();
+        let lang = lang
+            .split(|c: char| c.is_whitespace() || matches!(c, '{' | ';' | ','))
+            .next()
+            .unwrap_or("");
+        match lang {
+            "rust" | "rs" => CodeLang::Rust,
+            "python" | "py" | "python3" => CodeLang::Python,
+            "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" | "mjs" | "cjs" => {
+                CodeLang::JavaScript
+            }
+            "sh" | "bash" | "zsh" | "shell" | "fish" => CodeLang::Shell,
+            "json" | "jsonc" => CodeLang::Json,
+            "toml" | "ini" => CodeLang::Toml,
+            "yaml" | "yml" => CodeLang::Yaml,
+            "sql" | "postgres" | "postgresql" | "sqlite" => CodeLang::Sql,
+            "c" | "h" | "cpp" | "c++" | "cc" | "cxx" | "hpp" | "go" | "golang" | "java" | "cs"
+            | "csharp" | "kotlin" | "kt" | "swift" | "scala" | "php" | "dart" => CodeLang::CLike,
+            "ruby" | "rb" => CodeLang::Ruby,
+            "lua" => CodeLang::Lua,
+            "css" | "scss" | "sass" | "less" => CodeLang::Css,
+            "diff" | "patch" => CodeLang::Diff,
+            _ => CodeLang::Plain,
+        }
+    }
+
+    fn keywords(self) -> &'static [&'static str] {
+        match self {
+            CodeLang::Rust => &[
+                "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
+                "enum", "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match",
+                "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
+                "super", "trait", "true", "type", "unsafe", "use", "where", "while",
+            ],
+            CodeLang::Python => &[
+                "and", "as", "assert", "async", "await", "break", "case", "class", "continue",
+                "def", "del", "elif", "else", "except", "False", "finally", "for", "from",
+                "global", "if", "import", "in", "is", "lambda", "match", "None", "nonlocal", "not",
+                "or", "pass", "raise", "return", "self", "True", "try", "while", "with", "yield",
+            ],
+            CodeLang::JavaScript => &[
+                "async",
+                "await",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "const",
+                "continue",
+                "default",
+                "delete",
+                "do",
+                "else",
+                "enum",
+                "export",
+                "extends",
+                "false",
+                "finally",
+                "for",
+                "from",
+                "function",
+                "if",
+                "implements",
+                "import",
+                "in",
+                "instanceof",
+                "interface",
+                "let",
+                "new",
+                "null",
+                "of",
+                "private",
+                "protected",
+                "public",
+                "readonly",
+                "return",
+                "static",
+                "super",
+                "switch",
+                "this",
+                "throw",
+                "true",
+                "try",
+                "type",
+                "typeof",
+                "undefined",
+                "var",
+                "void",
+                "while",
+                "yield",
+            ],
+            CodeLang::Shell => &[
+                "case", "do", "done", "elif", "else", "esac", "export", "fi", "for", "function",
+                "if", "in", "local", "readonly", "return", "select", "then", "until", "while",
+            ],
+            CodeLang::Json => &["false", "null", "true"],
+            CodeLang::Toml => &["false", "true"],
+            CodeLang::Yaml => &["false", "no", "null", "off", "on", "true", "yes"],
+            CodeLang::Sql => &[
+                "all", "alter", "and", "as", "asc", "begin", "by", "case", "create", "delete",
+                "desc", "distinct", "drop", "else", "end", "exists", "from", "group", "having",
+                "in", "index", "inner", "insert", "into", "is", "join", "left", "like", "limit",
+                "not", "null", "offset", "on", "or", "order", "outer", "right", "select", "set",
+                "table", "then", "union", "update", "values", "when", "where",
+            ],
+            CodeLang::CLike => &[
+                "async",
+                "await",
+                "break",
+                "case",
+                "catch",
+                "class",
+                "const",
+                "continue",
+                "default",
+                "delete",
+                "do",
+                "else",
+                "enum",
+                "extends",
+                "false",
+                "final",
+                "finally",
+                "for",
+                "func",
+                "function",
+                "go",
+                "if",
+                "implements",
+                "import",
+                "in",
+                "interface",
+                "let",
+                "namespace",
+                "new",
+                "nil",
+                "null",
+                "package",
+                "private",
+                "protected",
+                "public",
+                "return",
+                "static",
+                "struct",
+                "super",
+                "switch",
+                "this",
+                "throw",
+                "true",
+                "try",
+                "type",
+                "using",
+                "var",
+                "void",
+                "while",
+            ],
+            CodeLang::Ruby => &[
+                "begin", "break", "case", "class", "def", "do", "else", "elsif", "end", "ensure",
+                "false", "for", "if", "in", "module", "next", "nil", "raise", "rescue", "return",
+                "self", "super", "then", "true", "unless", "until", "when", "while", "yield",
+            ],
+            CodeLang::Lua => &[
+                "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if",
+                "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until",
+                "while",
+            ],
+            CodeLang::Css | CodeLang::Diff | CodeLang::Plain => &[],
+        }
+    }
+
+    fn line_comment(self) -> Option<&'static str> {
+        match self {
+            CodeLang::Rust | CodeLang::JavaScript | CodeLang::CLike | CodeLang::Css => Some("//"),
+            CodeLang::Python
+            | CodeLang::Shell
+            | CodeLang::Toml
+            | CodeLang::Yaml
+            | CodeLang::Ruby => Some("#"),
+            CodeLang::Sql | CodeLang::Lua => Some("--"),
+            CodeLang::Json | CodeLang::Diff | CodeLang::Plain => None,
+        }
+    }
+
+    fn has_block_comments(self) -> bool {
+        matches!(
+            self,
+            CodeLang::Rust | CodeLang::JavaScript | CodeLang::CLike | CodeLang::Css | CodeLang::Sql
+        )
+    }
+}
+
+/// Lightweight syntax highlighting for fenced code. `lang` is the fence
+/// identifier; unknown languages render as plain code.
+#[cfg(test)]
 pub fn highlight_code(line: &str, lang: &str) -> Vec<Span> {
-    if lang.is_empty() {
+    let mut block_comment = false;
+    highlight_code_state(line, lang, &mut block_comment)
+}
+
+fn highlight_code_state(line: &str, lang: &str, block_comment: &mut bool) -> Vec<Span> {
+    let family = CodeLang::of(lang);
+    if family == CodeLang::Plain {
         return vec![Span::new(line, StyleKey::CodeBlock)];
     }
-    let comment = match lang {
-        "python" | "py" | "sh" | "bash" | "yaml" | "yml" | "toml" | "rb" => "#",
-        "sql" | "lua" => "--",
-        _ => "//",
-    };
+    if family == CodeLang::Diff {
+        let style = if line.starts_with("@@") || line.starts_with("+++") || line.starts_with("---")
+        {
+            StyleKey::Accent
+        } else if line.starts_with('+') {
+            StyleKey::Success
+        } else if line.starts_with('-') {
+            StyleKey::Error
+        } else {
+            StyleKey::CodeBlock
+        };
+        return vec![Span::new(line, style)];
+    }
+    if *block_comment {
+        *block_comment = !line.contains("*/");
+        return vec![Span::new(line, StyleKey::Muted)];
+    }
+
     let chars: Vec<char> = line.chars().collect();
     let mut spans = Vec::new();
     let mut i = 0;
@@ -457,11 +787,45 @@ pub fn highlight_code(line: &str, lang: &str) -> Vec<Span> {
             continue;
         }
         let suffix: String = chars[i..].iter().collect();
-        if suffix.starts_with(comment) {
-            spans.push(Span::new(suffix, StyleKey::Muted));
-            break;
+        if family.has_block_comments() && suffix.starts_with("/*") {
+            if let Some(end) = suffix.find("*/") {
+                let consumed = suffix[..end + 2].chars().count();
+                spans.push(Span::new(
+                    chars[i..i + consumed].iter().collect::<String>(),
+                    StyleKey::Muted,
+                ));
+                i += consumed;
+            } else {
+                spans.push(Span::new(suffix, StyleKey::Muted));
+                *block_comment = true;
+                break;
+            }
+            continue;
+        }
+        if let Some(comment) = family.line_comment() {
+            if suffix.starts_with(comment) {
+                spans.push(Span::new(suffix, StyleKey::Muted));
+                break;
+            }
         }
         if c == '"' || c == '\'' || c == '`' {
+            // Rust lifetimes look like a quote followed by an identifier.
+            if family == CodeLang::Rust
+                && c == '\''
+                && chars.get(i + 1).is_some_and(|next| next.is_alphabetic())
+                && chars.get(i + 2) != Some(&'\'')
+            {
+                let start = i;
+                i += 1;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                spans.push(Span::new(
+                    chars[start..i].iter().collect::<String>(),
+                    StyleKey::Code,
+                ));
+                continue;
+            }
             let quote = c;
             let start = i;
             i += 1;
@@ -478,7 +842,7 @@ pub fn highlight_code(line: &str, lang: &str) -> Vec<Span> {
             }
             spans.push(Span::new(
                 chars[start..i.min(chars.len())].iter().collect::<String>(),
-                StyleKey::Success,
+                StyleKey::String,
             ));
             continue;
         }
@@ -501,12 +865,22 @@ pub fn highlight_code(line: &str, lang: &str) -> Vec<Span> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            let style = if KEYWORDS.contains(&word.as_str()) {
-                StyleKey::Accent
+            let keyword = if family == CodeLang::Sql {
+                family
+                    .keywords()
+                    .iter()
+                    .any(|keyword| keyword.eq_ignore_ascii_case(&word))
             } else {
-                StyleKey::CodeBlock
+                family.keywords().contains(&word.as_str())
             };
-            spans.push(Span::new(word, style));
+            spans.push(Span::new(
+                word,
+                if keyword {
+                    StyleKey::Accent
+                } else {
+                    StyleKey::CodeBlock
+                },
+            ));
             continue;
         }
         spans.push(Span::new(c.to_string(), StyleKey::CodeBlock));
@@ -516,7 +890,12 @@ pub fn highlight_code(line: &str, lang: &str) -> Vec<Span> {
 }
 
 /// Collapse or expand a tool output for display.
-pub fn tool_output_lines(output: &str, expanded: bool, collapsed_lines: usize) -> Vec<String> {
+pub fn tool_output_lines(
+    output: &str,
+    expanded: bool,
+    collapsed_lines: usize,
+    error: bool,
+) -> Vec<String> {
     let lines: Vec<&str> = output.trim_end().split('\n').collect();
     if output.trim().is_empty() {
         return vec!["(no output)".to_string()];
@@ -528,11 +907,22 @@ pub fn tool_output_lines(output: &str, expanded: bool, collapsed_lines: usize) -
     if lines.len() <= shown {
         return lines.into_iter().map(str::to_string).collect();
     }
-    let mut out: Vec<String> = lines[..shown].iter().map(|s| s.to_string()).collect();
-    out.push(format!(
-        "… {} more line(s) (Ctrl+O to expand)",
-        lines.len() - shown
-    ));
+    if error {
+        // Failures usually end with the useful message, so keep the tail.
+        let head = 1;
+        let tail = shown.saturating_sub(head);
+        let hidden = lines.len() - head - tail;
+        let mut out: Vec<String> = lines[..head].iter().map(|s| s.to_string()).collect();
+        out.push(format!("… {hidden} line(s) hidden (Ctrl+O to expand)"));
+        out.extend(lines[lines.len() - tail..].iter().map(|s| s.to_string()));
+        return out;
+    }
+    // Keep the final line: shell tools put the exit status there.
+    let head = shown.saturating_sub(1);
+    let hidden = lines.len() - head - 1;
+    let mut out: Vec<String> = lines[..head].iter().map(|s| s.to_string()).collect();
+    out.push(format!("… {hidden} more line(s) (Ctrl+O to expand)"));
+    out.push(lines[lines.len() - 1].to_string());
     out
 }
 
@@ -598,7 +988,6 @@ impl History {
 /// Inputs for the status line.
 pub struct StatusInfo<'a> {
     pub model: &'a str,
-    pub provider_kind: &'a str,
     pub context_percent: f64,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -608,10 +997,10 @@ pub struct StatusInfo<'a> {
     /// place of the generic `working` state.
     pub activity: Option<&'a str>,
     pub plan: Option<&'a str>,
-    pub session: Option<&'a str>,
 }
 
-/// Compose the status line.
+/// Compose the status line. The state comes first so a narrow terminal
+/// truncates the least important tail instead of hiding what is happening.
 pub fn status_line(info: &StatusInfo<'_>) -> String {
     let state = match (info.running, info.activity) {
         (true, Some(activity)) => format!("{} {activity}", info.spinner),
@@ -619,21 +1008,24 @@ pub fn status_line(info: &StatusInfo<'_>) -> String {
         (false, _) => "ready".to_string(),
     };
     let mut line = format!(
-        "{} · {} · ctx {:.0}% · {} in / {} out",
-        info.model, info.provider_kind, info.context_percent, info.input_tokens, info.output_tokens
+        "{} · {} · ctx {:.0}%",
+        state, info.model, info.context_percent
     );
+    if info.input_tokens > 0 || info.output_tokens > 0 {
+        line.push_str(&format!(
+            " · {} in / {} out",
+            info.input_tokens, info.output_tokens
+        ));
+    }
     if let Some(plan) = info.plan {
         line.push_str(&format!(" · plan {plan}"));
-    }
-    line.push_str(&format!(" · {state}"));
-    if let Some(session) = info.session {
-        line.push_str(&format!(" · {session}"));
     }
     line
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
 
     #[test]
@@ -652,7 +1044,7 @@ mod tests {
         assert!(code
             .spans
             .iter()
-            .any(|s| s.text.contains("\"hi\"") && s.style == StyleKey::Success));
+            .any(|s| s.text.contains("\"hi\"") && s.style == StyleKey::String));
         assert!(code
             .spans
             .iter()
@@ -674,15 +1066,32 @@ mod tests {
     #[test]
     fn collapses_tool_output() {
         let output = "1\n2\n3\n4\n5";
-        let collapsed = tool_output_lines(output, false, 3);
+        let collapsed = tool_output_lines(output, false, 3, false);
         assert_eq!(collapsed.len(), 4);
-        assert!(collapsed[3].contains("2 more"));
-        let expanded = tool_output_lines(output, true, 3);
+        assert_eq!(collapsed[0], "1");
+        assert_eq!(collapsed[1], "2");
+        assert!(collapsed[2].contains("2 more"));
+        assert_eq!(collapsed[3], "5");
+        let expanded = tool_output_lines(output, true, 3, false);
         assert_eq!(expanded.len(), 5);
         assert_eq!(
-            tool_output_lines("", false, 3),
+            tool_output_lines("", false, 3, false),
             vec!["(no output)".to_string()]
         );
+    }
+
+    #[test]
+    fn collapsed_errors_keep_the_tail_visible() {
+        let output = (1..=10)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = tool_output_lines(&output, false, 3, true);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], "line 1");
+        assert!(rows[1].contains("7 line(s) hidden"));
+        assert_eq!(rows[2], "line 9");
+        assert_eq!(rows[3], "line 10");
     }
 
     #[test]
@@ -711,7 +1120,6 @@ mod tests {
     fn status_line_reports_usage_and_state() {
         let line = status_line(&StatusInfo {
             model: "anthropic/claude",
-            provider_kind: "api",
             context_percent: 42.4,
             input_tokens: 1200,
             output_tokens: 340,
@@ -719,21 +1127,18 @@ mod tests {
             spinner: "⠋",
             activity: None,
             plan: Some("1/3 done"),
-            session: Some("abc123"),
         });
+        assert!(line.starts_with("⠋ working"));
         assert!(line.contains("anthropic/claude"));
         assert!(line.contains("ctx 42%"));
         assert!(line.contains("1200 in / 340 out"));
-        assert!(line.contains("working"));
         assert!(line.contains("1/3 done"));
-        assert!(line.contains("abc123"));
     }
 
     #[test]
     fn status_line_shows_the_active_tool() {
         let line = status_line(&StatusInfo {
             model: "mock/echo",
-            provider_kind: "local",
             context_percent: 1.0,
             input_tokens: 0,
             output_tokens: 0,
@@ -741,10 +1146,32 @@ mod tests {
             spinner: "⠙",
             activity: Some("bash · cargo test"),
             plan: None,
-            session: None,
         });
-        assert!(line.contains("⠙ bash · cargo test"));
+        assert!(line.starts_with("⠙ bash · cargo test"));
         assert!(!line.contains("working"));
+        assert!(!line.contains("0 in / 0 out"));
+    }
+
+    #[test]
+    fn wrap_line_repeats_the_prefix_as_a_hanging_indent() {
+        let line = StyledLine::plain(
+            "  • the quick brown fox jumps over the lazy dog",
+            StyleKey::Text,
+        );
+        let rows = wrap_line(line, 24);
+        assert!(rows.len() > 1);
+        assert!(rows[0].text().starts_with("  • "));
+        for row in &rows[1..] {
+            assert!(row.text().starts_with("    "), "{:?}", row.text());
+        }
+    }
+
+    #[test]
+    fn settle_boundary_keeps_structural_lines_whole() {
+        let text = "- a bullet that is long enough to need wrapping in a narrow terminal";
+        assert_eq!(settle_boundary(text, 0, 20), 0);
+        let code = "```rust fn main() { println!(\"long\"); }";
+        assert_eq!(settle_boundary(code, 0, 20), 0);
     }
 
     #[test]
@@ -789,12 +1216,140 @@ mod tests {
     #[test]
     fn settle_boundary_hard_breaks_a_long_word() {
         let text = "x".repeat(200);
-        assert_eq!(settle_boundary(&text, 0, 32), 32);
+        assert_eq!(settle_boundary(&text, 0, 32), 30);
+    }
+
+    fn style_of(spans: &[Span], text: &str) -> Option<StyleKey> {
+        spans
+            .iter()
+            .find(|span| span.text == text)
+            .map(|span| span.style)
     }
 
     #[test]
     fn code_highlighting_handles_unknown_language() {
         let spans = highlight_code("hello world", "");
         assert_eq!(spans, vec![Span::new("hello world", StyleKey::CodeBlock)]);
+        let spans = highlight_code("def x: pass", "brainfuck");
+        assert!(spans.iter().all(|span| span.style == StyleKey::CodeBlock));
+    }
+
+    #[test]
+    fn rust_highlights_keywords_strings_and_comments() {
+        let spans = highlight_code("fn main() { let s = \"hi\"; // note", "rust");
+        assert_eq!(style_of(&spans, "fn"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "let"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "\"hi\""), Some(StyleKey::String));
+        assert_eq!(style_of(&spans, "// note"), Some(StyleKey::Muted));
+    }
+
+    #[test]
+    fn python_uses_hash_comments() {
+        let spans = highlight_code("def f():  # note", "python");
+        assert_eq!(style_of(&spans, "def"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "# note"), Some(StyleKey::Muted));
+    }
+
+    #[test]
+    fn sql_keywords_are_case_insensitive() {
+        let spans = highlight_code("SELECT id FROM t -- note", "sql");
+        assert_eq!(style_of(&spans, "SELECT"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "FROM"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "-- note"), Some(StyleKey::Muted));
+    }
+
+    #[test]
+    fn json_highlights_strings_and_literals() {
+        let spans = highlight_code("{\"ok\": true, \"n\": 3}", "json");
+        assert_eq!(style_of(&spans, "\"ok\""), Some(StyleKey::String));
+        assert_eq!(style_of(&spans, "true"), Some(StyleKey::Accent));
+        assert_eq!(style_of(&spans, "3"), Some(StyleKey::Code));
+    }
+
+    #[test]
+    fn diff_lines_get_change_colors() {
+        assert_eq!(highlight_code("+added", "diff")[0].style, StyleKey::Success);
+        assert_eq!(highlight_code("-removed", "diff")[0].style, StyleKey::Error);
+        assert_eq!(
+            highlight_code("@@ -1 +1 @@", "diff")[0].style,
+            StyleKey::Accent
+        );
+    }
+
+    #[test]
+    fn block_comments_carry_across_lines() {
+        let mut block = false;
+        assert_eq!(
+            highlight_code_state("/* start", "rust", &mut block)[0].style,
+            StyleKey::Muted
+        );
+        assert!(block);
+        assert_eq!(
+            highlight_code_state("still inside", "rust", &mut block)[0].style,
+            StyleKey::Muted
+        );
+        assert!(block);
+        assert_eq!(
+            highlight_code_state("end */ fn main", "rust", &mut block)[0].style,
+            StyleKey::Muted
+        );
+        assert!(!block);
+        assert_eq!(
+            highlight_code_state("fn main", "rust", &mut block)[0].style,
+            StyleKey::Accent
+        );
+    }
+
+    #[test]
+    fn rust_lifetimes_are_not_strings() {
+        let spans = highlight_code("fn f<'a>(x: &'a str) {}", "rust");
+        assert_eq!(style_of(&spans, "'a"), Some(StyleKey::Code));
+    }
+
+    #[test]
+    fn streaming_code_blocks_highlight_before_the_closing_fence() {
+        let mut renderer = MarkdownRenderer::default();
+        renderer.push_line("```rust");
+        let line = renderer.push_line("fn main() {");
+        assert!(line.text().contains("fn"));
+        assert!(line.spans.iter().any(|span| span.style == StyleKey::Accent));
+        let line = renderer.push_line("    // unfinished");
+        assert!(line.spans.iter().any(|span| span.style == StyleKey::Muted));
+    }
+
+    #[test]
+    fn search_highlight_marks_matches_without_changing_text() {
+        let line = StyledLine::plain("alpha BETA gamma", StyleKey::Text);
+        let highlighted = line.highlight("beta");
+        assert_eq!(highlighted.text(), "alpha BETA gamma");
+        assert_eq!(
+            highlighted
+                .spans
+                .iter()
+                .find(|span| span.text == "BETA")
+                .map(|span| span.style),
+            Some(StyleKey::SearchMatch)
+        );
+        assert_eq!(line.highlight("missing").text(), "alpha BETA gamma");
+        let unicode = StyledLine::plain("İstanbul café", StyleKey::Text);
+        assert_eq!(unicode.highlight("stan").text(), "İstanbul café");
+        let cafe = StyledLine::plain("café au lait", StyleKey::Text);
+        assert_eq!(cafe.highlight("café").text(), "café au lait");
+        assert!(cafe
+            .highlight("café")
+            .spans
+            .iter()
+            .any(|span| span.style == StyleKey::SearchMatch));
+    }
+
+    #[test]
+    fn long_code_blocks_render_line_by_line() {
+        let mut renderer = MarkdownRenderer::default();
+        renderer.push_line("```rust");
+        for _ in 0..1_000 {
+            renderer.push_line("let value = 42;");
+        }
+        let line = renderer.push_line("```");
+        assert_eq!(line.text(), "└");
     }
 }

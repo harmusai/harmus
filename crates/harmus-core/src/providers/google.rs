@@ -183,8 +183,10 @@ impl Provider for GoogleProvider {
         let reader = std::io::BufReader::new(response.into_reader());
         let mut turn = AssistantTurn::default();
         let mut call_seq: u64 = 0;
+        let mut finished = false;
+        let mut sse = super::SseLines::new(reader, "data:");
 
-        for item in super::SseLines::new(reader, "data:") {
+        for item in &mut sse {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -230,6 +232,12 @@ impl Provider for GoogleProvider {
                     }
                 }
             }
+            if v.pointer("/candidates/0/finishReason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty())
+            {
+                finished = true;
+            }
             if let Some(error) = v.get("error") {
                 let message = error
                     .get("message")
@@ -251,6 +259,14 @@ impl Provider for GoogleProvider {
                     .unwrap_or(0);
                 emit(StreamEvent::Usage(turn.usage));
             }
+        }
+        let interrupted = !finished
+            && !sse.done()
+            && (!turn.text.is_empty()
+                || !turn.tool_calls.is_empty()
+                || turn.usage.input_tokens > 0);
+        if interrupted {
+            return Err(super::interrupted_stream("google"));
         }
         if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
             return Err(super::incomplete_stream("google"));

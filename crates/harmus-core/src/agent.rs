@@ -470,12 +470,7 @@ fn run_loop(
                 session.push_message(Message::user_blocks(results));
                 return Err("cancelled".into());
             }
-            (hooks.emit)(AgentEvent::ToolStart {
-                name: call.name.clone(),
-                input: call.input.clone(),
-            });
             outcome.tool_calls += 1;
-            let started = Instant::now();
 
             let signature = format!("{}:{}", call.name, call.input);
             let repeats = {
@@ -515,29 +510,26 @@ fn run_loop(
                 return Err(message);
             }
 
-            let mut result = if call.name == "delegate" {
-                handle_delegate(
-                    config,
-                    session,
-                    provider,
-                    &ctx,
-                    call,
-                    hooks,
-                    &mut delegations,
-                )
-            } else if let Some(parse_error) = &call.parse_error {
-                ToolResult::err(format!(
-                    "{}: the tool arguments were not valid JSON ({}). Re-issue the call with a valid JSON object.",
-                    call.name, parse_error
-                ))
-            } else if let Some(request) = bash_approval(config, call) {
+            // A declined command never starts, so the UI must not announce it
+            // as running. Approval comes before ToolStart for the same reason.
+            let mut duration_ms = 0;
+            let mut result = if let Some(request) = bash_approval(config, call) {
                 let approved = hooks
                     .approve
                     .as_ref()
                     .map(|approve| approve(&request))
                     .unwrap_or(false);
                 if approved {
-                    execute_call(&builtin, external_tools, call, &ctx, hooks)
+                    (hooks.emit)(AgentEvent::ToolStart {
+                        name: call.name.clone(),
+                        input: call.input.clone(),
+                    });
+                    let started = Instant::now();
+                    let result = execute_call(&builtin, external_tools, call, &ctx, hooks);
+                    duration_ms = started.elapsed().as_millis() as u64;
+                    result
+                } else if session.cancel.load(Ordering::Relaxed) {
+                    ToolResult::err("approval cancelled by user".to_string())
                 } else {
                     ToolResult::err(format!(
                         "user declined to run this command ({}): {}",
@@ -546,7 +538,31 @@ fn run_loop(
                     ))
                 }
             } else {
-                execute_call(&builtin, external_tools, call, &ctx, hooks)
+                (hooks.emit)(AgentEvent::ToolStart {
+                    name: call.name.clone(),
+                    input: call.input.clone(),
+                });
+                let started = Instant::now();
+                let result = if call.name == "delegate" {
+                    handle_delegate(
+                        config,
+                        session,
+                        provider,
+                        &ctx,
+                        call,
+                        hooks,
+                        &mut delegations,
+                    )
+                } else if let Some(parse_error) = &call.parse_error {
+                    ToolResult::err(format!(
+                        "{}: the tool arguments were not valid JSON ({}). Re-issue the call with a valid JSON object.",
+                        call.name, parse_error
+                    ))
+                } else {
+                    execute_call(&builtin, external_tools, call, &ctx, hooks)
+                };
+                duration_ms = started.elapsed().as_millis() as u64;
+                result
             };
             result.output = crate::security::redact_secrets(&result.output);
 
@@ -558,7 +574,6 @@ fn run_loop(
                 }
             }
 
-            let duration_ms = started.elapsed().as_millis() as u64;
             if call.name == "bash" {
                 let command = call
                     .input
@@ -967,6 +982,7 @@ mod tests {
     use crate::providers::Provider;
     use crate::types::{ModelInfo, StreamEvent};
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
 
     /// A deterministic provider that replays scripted turns.
@@ -1358,6 +1374,63 @@ mod tests {
         let mut hooks = AgentHooks::noop();
         hooks.approve = Some(Box::new(|_| false));
         run_turn(&session, &provider, &config, &[], "delete", &mut hooks).unwrap();
+        assert!(dir.join("keep.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn denied_approval_does_not_announce_a_tool_start() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("bash", json!({"command": "rm -rf keep.txt"})),
+            text_turn("declined"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let starts = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = starts.clone();
+        let mut hooks = AgentHooks::noop();
+        hooks.approve = Some(Box::new(|_| false));
+        hooks.emit = Box::new(move |event| {
+            if let AgentEvent::ToolStart { .. } = event {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        run_turn(&session, &provider, &config, &[], "delete", &mut hooks).unwrap();
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert!(dir.join("keep.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_approval_reports_cancellation_without_running() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+        let flag = session.cancel.clone();
+        let provider = ScriptedProvider::new(vec![tool_turn(
+            "bash",
+            json!({"command": "rm -rf keep.txt"}),
+        )]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let mut hooks = AgentHooks::noop();
+        hooks.approve = Some(Box::new(move |_| {
+            flag.store(true, Ordering::Relaxed);
+            false
+        }));
+        let err = run_turn(&session, &provider, &config, &[], "delete", &mut hooks).unwrap_err();
+        assert_eq!(err, "cancelled");
+        let history = session.messages();
+        let result = history
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(result.contains("approval cancelled by user"), "{result}");
         assert!(dir.join("keep.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

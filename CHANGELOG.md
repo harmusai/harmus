@@ -6,6 +6,84 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- PageUp/PageDown, Home/End (with an empty prompt), and the mouse wheel scroll
+  the transcript. While scrolled, the status line shows the visible row range
+  and streaming output no longer moves the view; sending or End returns to the
+  bottom
+- `/find <text>` searches user and assistant messages, jumps to the first
+  match, highlights matches in place, and steps through matches with
+  `/find next`, `/find prev`, and `/find clear`. `/find clear` restores the
+  previous scroll position. Quote the query to search for a reserved word
+- Fenced code is highlighted by language: Rust, Python, JavaScript/TypeScript,
+  shell, JSON, TOML, YAML, SQL, C-like languages, Ruby, Lua, CSS, and diff.
+  Block comments carry across lines, and unknown languages render as plain code
+
+### Changed
+
+- Counts read `1 turn`, `2 turns` instead of `1 turn(s)` in the TUI, `ask`,
+  `plugins`, completion reports, and subagent summaries
+- Tool calls report their duration for tools other than `bash`
+- Short transcripts stay bottom-aligned above the prompt, with the banner kept
+  visible, and the composer grows with the draft up to eight rows on taller
+  terminals
+- Strings, keywords, numbers, and comments use distinct colors in code blocks
+- A non-zero shell exit shows `✗` and keeps the exit status and final output
+  lines visible in the collapsed view
+- Collapsed failed tool output keeps its final lines, and long diff lines wrap
+  with a hanging indent instead of being cut off
+
+### Fixed
+
+- The transcript viewport now repaints only the visible rows and reuses a
+  cached render between scroll steps, instead of rebuilding the entire
+  scrollback on every key
+- `/clear` during a running turn cancels the turn, denies a pending approval,
+  discards late events, and keeps the cleared view while preserving the session
+  and any queued prompt. Slash commands now work while an approval is pending
+- `/clear` keeps the banner and pins the prompt to the bottom of the screen
+  instead of leaving the footer floating under the cleared transcript
+- A transcript replay fills the visible rows, so the footer stays at the bottom
+  on short conversations after a resize, Ctrl+L, or `/clear`
+- A prompt typed while an approval is pending is queued without panicking when
+  the turn finishes
+- A second Esc quits promptly after a cancellation, and held-key repeats no
+  longer count as extra Esc presses
+- Provider failures render as one `✗` block with indented recovery text instead
+  of a stray empty `✗` line
+- Tool entries no longer repeat the tool name in the label (`bash bash — ...`)
+- The approval notice ends the model message instead of appearing behind it
+- Search hits are recomputed after output expansion and terminal resizes, so
+  the current match stays visible; repeated `/find` commands keep the
+  pre-search scroll position for `/find clear`
+- Queued messages enter input history, a failed turn reveals its error even
+  when the view is scrolled up, and typing during a scrolled turn shows
+  `Enter queues`
+- A provider stream that closes before its finish marker is reported as an
+  interrupted stream instead of a successful partial reply
+- The status line keeps `awaiting approval` visible if an approval arrives as a
+  turn settles, and the scrolled row count refreshes when a turn ends without
+  moving the viewport
+- The approval footer keeps `y/n`, the queued marker, and `Esc cancels` visible
+  at 80 columns instead of truncating the controls after the command
+- Cancelling a turn with a queued message restores the message without a
+  `RefCell already mutably borrowed` panic while the footer repaints
+- At very narrow widths the footer names only the keys that fit, such as
+  `y/n · Esc cancels` and `Enter sends · Esc`, instead of cutting a control
+  name in half
+- A second prompt sent while one is already queued stays in the composer and
+  reports that a message is already queued, instead of replacing the first one
+- Cancelling while a prompt is queued and a separate draft is in the composer
+  restores the queued prompt and keeps the draft in input history
+- Search highlights accented text and jumps to the wrapped transcript row;
+  Home and PageUp on a transcript that fits the window return to follow mode
+- Small terminals keep two transcript rows down to five terminal rows (one at
+  four), and a one- or two-row scrollback no longer hides the newest row
+- The scrolled row count updates while a reply streams, without moving the
+  viewport, and repeated `/find next`/`/find prev` reuse cached matches until
+  the transcript or width changes
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

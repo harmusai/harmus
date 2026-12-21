@@ -15,6 +15,7 @@ import type { LoadedPlugin, PluginIssue, PluginSettings } from "../plugins/loade
 import { activate } from "../plugins/runtime.ts";
 import { bold, dim, green, red, yellow, accent } from "../ansi.ts";
 import { projectRoot } from "../settings.ts";
+import { plural } from "../ui.ts";
 
 const PLUGIN_TEMPLATE = `import { definePlugin, defineTool, defineCommand } from "@harmusai/harmus-plugin-sdk";
 
@@ -203,7 +204,7 @@ async function validatePlugins(name: string | undefined, cwd: string): Promise<n
                         console.log(`${red("✗")} ${loaded.plugin.name}`);
                         for (const error of result.errors) console.log(`    ${error}`);
                 } else {
-                        console.log(`${green("✓")} ${loaded.plugin.name} ${dim(`(${loaded.plugin.tools?.length ?? 0} tool(s), ${loaded.plugin.commands?.length ?? 0} command(s))`)}`);
+                        console.log(`${green("✓")} ${loaded.plugin.name} ${dim(`(${plural(loaded.plugin.tools?.length ?? 0, "tool")}, ${plural(loaded.plugin.commands?.length ?? 0, "command")})`)}`);
                 }
                 for (const warning of warnings) console.log(`    ${yellow("!")} ${warning}`);
         }

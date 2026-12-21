@@ -27,6 +27,11 @@ function renderPlan(plan: unknown): string {
         return `\n${lines.join("\n")}`;
 }
 
+/** `1 turn`, `2 turns`. */
+export function plural(count: number, noun: string): string {
+        return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
 export function renderEvent(event: CoreEvent): string | null {
         switch (event.type) {
                 case "turn_start":

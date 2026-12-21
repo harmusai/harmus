@@ -180,9 +180,12 @@ Inside the TUI:
 
 | Key / command | Action |
 | --- | --- |
-| `Esc` / `Ctrl+C` | cancels a running turn; quits when idle. A second Esc quits immediately while cancelling |
+| `Esc` / `Ctrl+C` | cancels a running turn; clears a draft or an active search; quits when idle. A second Esc quits immediately once cancellation starts |
 | `Enter` / `Shift+Enter` | send / insert a newline |
 | `Ctrl+P` / `Ctrl+N` | previous / next input history entry |
+| `PageUp` / `PageDown` | scroll the transcript one page; typing keeps the current position |
+| `Home` / `End` | jump to the top or bottom when the prompt is empty |
+| Mouse wheel | scroll the transcript when the pointer is above the prompt |
 | `Ctrl+O` | expand or collapse tool output |
 | `Ctrl+L` | repaint the transcript |
 | `/help` | command list |
@@ -197,15 +200,20 @@ Inside the TUI:
 | `/diff [path]` | show the current diff with added/removed coloring |
 | `/review` | run a read-only review and show findings |
 | `/checkpoint [restore]` | inspect checkpoints or restore agent changes |
-| `/clear` | clear the transcript view |
+| `/find <text>` | search user and assistant messages, jump to the first match, and highlight matches; `/find next` and `/find prev` step through matches, and `/find clear` ends the search and restores the previous position. Quote the query to search for a reserved word |
+| `/clear` | clear the transcript view; cancels a running turn first |
 
 The TUI stays interactive while a turn runs. The status line reports the
 current state (planning, generating, running a tool, waiting for approval,
 verifying, cancelling, ready, cancelled, failed), and the prompt keeps
-accepting input. Responses stream into the terminal scrollback as they arrive,
-so the terminal's own paging keys keep working. Resizing the terminal reflows
-the layout and re-renders the transcript. Terminal raw mode and the cursor are
-restored after a normal exit, a cancellation, and errors.
+accepting input. Responses stream into a transcript viewport that follows new
+output until you scroll up; while scrolled, the status line shows the visible
+row range and streaming output does not move the view. Sending a message or
+pressing End returns to the bottom. `/find` jumps to the first match, highlights
+matching text, and `/find clear` restores the previous scroll position.
+Resizing the terminal reflows the layout and re-renders the transcript.
+Terminal raw mode and the cursor are restored after a normal exit, a
+cancellation, and errors.
 | `/quit` | leave |
 
 ## Environment variables (full list)

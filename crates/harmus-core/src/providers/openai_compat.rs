@@ -243,9 +243,10 @@ impl Provider for OpenAiCompatibleProvider {
         let mut turn = AssistantTurn::default();
         // (index, id, name, accumulated arguments JSON)
         let mut partial_tools: Vec<(usize, String, String, String)> = Vec::new();
-        let mut emitted_text = false;
+        let mut finished = false;
+        let mut sse = super::SseLines::new(reader, "data:");
 
-        for item in super::SseLines::new(reader, "data:") {
+        for item in &mut sse {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
             }
@@ -264,6 +265,12 @@ impl Provider for OpenAiCompatibleProvider {
                     crate::security::redact_secrets(message)
                 ));
             }
+            if v.pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty())
+            {
+                finished = true;
+            }
             let delta = v
                 .pointer("/choices/0/delta")
                 .cloned()
@@ -271,7 +278,6 @@ impl Provider for OpenAiCompatibleProvider {
             if let Some(text) = delta.get("content").and_then(Value::as_str) {
                 if !text.is_empty() {
                     turn.text.push_str(text);
-                    emitted_text = true;
                     emit(StreamEvent::TextDelta(text.to_string()));
                 }
             }
@@ -318,6 +324,13 @@ impl Provider for OpenAiCompatibleProvider {
             }
         }
 
+        let interrupted = !finished
+            && !sse.done()
+            && (!turn.text.is_empty() || !partial_tools.is_empty() || turn.usage.input_tokens > 0);
+        if interrupted {
+            return Err(super::interrupted_stream(label));
+        }
+
         for (_, id, name, args) in partial_tools {
             if name.is_empty() {
                 continue;
@@ -336,7 +349,6 @@ impl Provider for OpenAiCompatibleProvider {
         }
 
         if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
-            let _ = emitted_text;
             return Err(super::incomplete_stream(label));
         }
         emit(StreamEvent::Usage(Usage {

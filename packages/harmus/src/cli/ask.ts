@@ -11,7 +11,7 @@ import { CoreBridge } from "../core-bridge.ts";
 import type { ApprovalRequest } from "../core-bridge.ts";
 import { discoverPluginReport } from "../plugins/loader.ts";
 import { activate, bindToBridge } from "../plugins/runtime.ts";
-import { renderEvent } from "../ui.ts";
+import { plural, renderEvent } from "../ui.ts";
 import { findCore } from "../binaries.ts";
 import { dim } from "../ansi.ts";
 import { projectRoot } from "../settings.ts";
@@ -191,7 +191,7 @@ export async function cmdAsk(args: string[]): Promise<number> {
                         console.log("");
                         console.error(
                                 dim(
-                                        `# ${result.turns} turn(s), ${result.toolCalls} tool call(s), ${usage.input_tokens} in / ${usage.output_tokens} out tokens · session ${session.sessionId}`,
+                                        `# ${plural(result.turns, "turn")}, ${plural(result.toolCalls, "tool call")}, ${usage.input_tokens} in / ${usage.output_tokens} out tokens · session ${session.sessionId}`,
                                 ),
                         );
                         if (result.verified === false) {

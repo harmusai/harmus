@@ -95,7 +95,7 @@ It is built as three layers, each in the language best suited to the job:
 
 The TypeScript layer talks to the Rust core over a JSON-RPC protocol on stdio, and the core calls back into TypeScript for plugin tools. Plugins run on Bun while the agent loop stays in Rust. See [docs/architecture.md](docs/architecture.md).
 
-The TUI keeps accepting input and redrawing while a turn streams, runs a tool, or waits for approval. Resizing and cancellation are handled without freezing the interface.
+The TUI keeps accepting input and redrawing while a turn streams, runs a tool, or waits for approval. Resizing and cancellation are handled without freezing the interface. Short conversations stay bottom-aligned above the prompt, fenced code is highlighted by language, and `/find` jumps to matches and highlights them. Scroll with PageUp/PageDown, Home/End, or the mouse wheel; streaming output follows the bottom until you scroll up.
 
 ## Models
 

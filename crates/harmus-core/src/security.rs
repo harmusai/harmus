@@ -254,7 +254,8 @@ fn redaction_patterns() -> &'static Vec<Regex> {
             r"xox[baprs]-[A-Za-z0-9-]{10,}",
             r"AIza[0-9A-Za-z_-]{30,}",
             r"(?i)bearer\s+[A-Za-z0-9._~+/-]{12,}=*",
-            r#"(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{12,}"#,
+            r#"(?i)"?authorization"?\s*:\s*"?(?:bearer|basic|token)?\s*[A-Za-z0-9._~+/=-]{8,}"?"#,
+            r#"(?i)"?(api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password)"?\s*[:=]\s*"?[A-Za-z0-9._~+/=-]{8,}"?"#,
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
         ]
         .iter()
@@ -304,6 +305,28 @@ mod tests {
         assert!(!redacted.contains("sk-abcdefghijklmnopqrstuvwx"));
         assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn redacts_authorization_headers_and_json_keys() {
+        for text in [
+            "Authorization: Bearer abcdefghijklmnopqrstuvwx",
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            r#"{"apiKey":"sk-abcdefghijklmnopqrstuvwx"}"#,
+            r#"{"authorization":"Basic dXNlcjpwYXNzd29yZA=="}"#,
+            "x-api-key: abcdefghijklmnop",
+        ] {
+            let redacted = redact_secrets(text);
+            assert!(redacted.contains("[redacted]"), "{text} -> {redacted}");
+            assert!(
+                !redacted.contains("abcdefghijklmnop"),
+                "{text} -> {redacted}"
+            );
+            assert!(
+                !redacted.contains("dXNlcjpwYXNzd29yZA"),
+                "{text} -> {redacted}"
+            );
+        }
     }
 
     #[test]
