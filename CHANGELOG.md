@@ -72,6 +72,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - At very narrow widths the footer names only the keys that fit, such as
   `y/n · Esc cancels` and `Enter sends · Esc`, instead of cutting a control
   name in half
+- A second prompt sent while one is already queued stays in the composer and
+  reports that a message is already queued, instead of replacing the first one
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
 - Small terminals keep two transcript rows down to five terminal rows (one at

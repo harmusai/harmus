@@ -167,6 +167,17 @@ impl Ui {
         self.search.borrow_mut().take()
     }
 
+    /// Queues one prompt for the next turn. A second prompt is refused so the
+    /// first one is not silently replaced.
+    fn queue_prompt(&self, text: String) -> bool {
+        let mut queued = self.queued.borrow_mut();
+        if queued.is_some() {
+            return false;
+        }
+        *queued = Some(text);
+        true
+    }
+
     fn set_activity(&self, activity: Option<String>) {
         *self.activity.borrow_mut() = activity;
         self.dirty.set(true);
@@ -535,9 +546,15 @@ fn main() -> opentui::Result<()> {
                     // Keep the approval pending and treat this as the next
                     // prompt, not as a silent denial.
                     *st.ui.approval.borrow_mut() = Some((request, reply));
+                    if !st.ui.queue_prompt(line.clone()) {
+                        st.ui
+                            .notice("a message is already queued — wait or press Esc");
+                        refresh_detail(&st);
+                        schedule(cx.app(), &st);
+                        return;
+                    }
                     st.history.borrow_mut().push(&line);
                     st.history.borrow_mut().reset();
-                    *st.ui.queued.borrow_mut() = Some(line);
                     set_prompt(&st, "");
                     refresh_detail(&st);
                     schedule(cx.app(), &st);
@@ -565,9 +582,15 @@ fn main() -> opentui::Result<()> {
             if st.ui.running.get() {
                 // Keep the text instead of discarding it: it runs when the
                 // current turn finishes.
+                if !st.ui.queue_prompt(line.clone()) {
+                    st.ui
+                        .notice("a message is already queued — wait or press Esc");
+                    refresh_detail(&st);
+                    schedule(cx.app(), &st);
+                    return;
+                }
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
-                *st.ui.queued.borrow_mut() = Some(line);
                 set_prompt(&st, "");
                 refresh_detail(&st);
                 schedule(cx.app(), &st);
@@ -2531,6 +2554,14 @@ mod tests {
             transcript.push(Entry::new(EntryKind::User, "", "hello"));
         }
         ui
+    }
+
+    #[test]
+    fn queue_prompt_keeps_the_first_message() {
+        let ui = Ui::new();
+        assert!(ui.queue_prompt("first".into()));
+        assert!(!ui.queue_prompt("second".into()));
+        assert_eq!(ui.take_queued().as_deref(), Some("first"));
     }
 
     #[test]
