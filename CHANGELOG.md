@@ -69,6 +69,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   at 80 columns instead of truncating the controls after the command
 - Cancelling a turn with a queued message restores the message without a
   `RefCell already mutably borrowed` panic while the footer repaints
+- At very narrow widths the footer names only the keys that fit, such as
+  `y/n · Esc cancels` and `Enter sends · Esc`, instead of cutting a control
+  name in half
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
 - Small terminals keep two transcript rows down to five terminal rows (one at

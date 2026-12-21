@@ -161,6 +161,12 @@ impl Ui {
         self.queued.borrow_mut().take()
     }
 
+    /// Takes the active search so the caller can update it without holding
+    /// the borrow across transcript measurement or a repaint.
+    fn take_search(&self) -> Option<SearchState> {
+        self.search.borrow_mut().take()
+    }
+
     fn set_activity(&self, activity: Option<String>) {
         *self.activity.borrow_mut() = activity;
         self.dirty.set(true);
@@ -1530,12 +1536,13 @@ fn start_search(st: &AppState, query: &str) {
 
 fn search_step(st: &AppState, forward: bool) {
     refresh_search(st);
-    let Some(mut search) = st.ui.search.borrow_mut().take() else {
+    let Some(mut search) = st.ui.take_search() else {
         st.ui.error("no active search — /find <text>");
         return;
     };
     let count = search.hits.len();
     if count == 0 {
+        *st.ui.search.borrow_mut() = Some(search);
         return;
     }
     search.index = if forward {
@@ -1571,7 +1578,7 @@ fn show_search_hit(st: &AppState) {
 }
 
 fn refresh_search(st: &AppState) {
-    let Some(mut search) = st.ui.search.borrow_mut().take() else {
+    let Some(mut search) = st.ui.take_search() else {
         return;
     };
     let width = content_width(st);
@@ -1597,7 +1604,7 @@ fn refresh_search(st: &AppState) {
 }
 
 fn clear_search(st: &AppState) {
-    let Some(search) = st.ui.search.borrow_mut().take() else {
+    let Some(search) = st.ui.take_search() else {
         return;
     };
     st.ui.scroll_follow.set(search.saved_follow);
@@ -1687,7 +1694,9 @@ fn refresh_detail(st: &AppState) {
     let text = if let Some((request, _)) = approval {
         let command = one_line(&request.command);
         let queued = if queued.is_some() { " · queued" } else { "" };
-        if width < 56 {
+        if width < 34 {
+            " y/n · Esc cancels".to_string()
+        } else if width < 56 {
             format!(
                 " y/n: {} · Esc cancels{queued}",
                 truncate_chars(&command, (width as usize).saturating_sub(29 + queued.len()))
@@ -1702,7 +1711,9 @@ fn refresh_detail(st: &AppState) {
         if st.ui.activity.borrow().as_deref() == Some("cancelling") {
             " cancelling — Esc again quits".to_string()
         } else if let Some(text) = queued {
-            if width < 56 {
+            if width < 34 {
+                " queued · Esc".to_string()
+            } else if width < 56 {
                 " queued · Esc cancels".to_string()
             } else {
                 format!(
@@ -1729,7 +1740,7 @@ fn refresh_detail(st: &AppState) {
             .map(|percent| format!(" · ↑ {percent}%"))
             .unwrap_or_default();
         if width < 34 {
-            format!(" Esc clears · Enter sends{scroll}")
+            " Enter sends · Esc".to_string()
         } else if width < 56 {
             format!(" Enter sends · Ctrl+J · Esc clears{scroll}")
         } else {
@@ -2520,6 +2531,27 @@ mod tests {
             transcript.push(Entry::new(EntryKind::User, "", "hello"));
         }
         ui
+    }
+
+    #[test]
+    fn taking_a_search_releases_the_borrow() {
+        let ui = Ui::new();
+        *ui.search.borrow_mut() = Some(SearchState {
+            query: "term".into(),
+            hits: Vec::new(),
+            index: 0,
+            truncated: false,
+            saved_follow: true,
+            saved_top: 0,
+            revision: 0,
+            width: 80,
+        });
+        assert_eq!(
+            ui.take_search().map(|search| search.query),
+            Some("term".into())
+        );
+        assert!(ui.search.try_borrow().is_ok());
+        assert!(ui.take_search().is_none());
     }
 
     #[test]
