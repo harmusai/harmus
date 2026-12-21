@@ -528,6 +528,8 @@ fn run_loop(
                     let result = execute_call(&builtin, external_tools, call, &ctx, hooks);
                     duration_ms = started.elapsed().as_millis() as u64;
                     result
+                } else if session.cancel.load(Ordering::Relaxed) {
+                    ToolResult::err("approval cancelled by user".to_string())
                 } else {
                     ToolResult::err(format!(
                         "user declined to run this command ({}): {}",
@@ -1397,6 +1399,38 @@ mod tests {
         });
         run_turn(&session, &provider, &config, &[], "delete", &mut hooks).unwrap();
         assert_eq!(starts.load(Ordering::Relaxed), 0);
+        assert!(dir.join("keep.txt").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancelled_approval_reports_cancellation_without_running() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+        let flag = session.cancel.clone();
+        let provider = ScriptedProvider::new(vec![tool_turn(
+            "bash",
+            json!({"command": "rm -rf keep.txt"}),
+        )]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let mut hooks = AgentHooks::noop();
+        hooks.approve = Some(Box::new(move |_| {
+            flag.store(true, Ordering::Relaxed);
+            false
+        }));
+        let err = run_turn(&session, &provider, &config, &[], "delete", &mut hooks).unwrap_err();
+        assert_eq!(err, "cancelled");
+        let history = session.messages();
+        let result = history
+            .iter()
+            .flat_map(|message| message.content.iter())
+            .find_map(|block| match block {
+                ContentBlock::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            })
+            .unwrap();
+        assert!(result.contains("approval cancelled by user"), "{result}");
         assert!(dir.join("keep.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

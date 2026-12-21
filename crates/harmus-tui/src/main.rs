@@ -262,6 +262,8 @@ struct AppState {
     status: Text,
     detail: Text,
     prompt: Textarea,
+    /// Prompt content rows currently applied to the footer layout.
+    prompt_rows: Cell<u16>,
     history: Rc<RefCell<History>>,
     theme: Theme,
 }
@@ -427,6 +429,7 @@ fn main() -> opentui::Result<()> {
         status: status.clone(),
         detail: detail.clone(),
         prompt: prompt.clone(),
+        prompt_rows: Cell::new(0),
         history: Rc::new(RefCell::new(History::default())),
         theme,
     };
@@ -474,9 +477,10 @@ fn main() -> opentui::Result<()> {
 
     {
         let st = state.clone();
-        prompt
-            .clone()
-            .on_change(move |_cx, _text| refresh_detail(&st));
+        prompt.clone().on_change(move |cx, _text| {
+            apply_layout(&st);
+            schedule(cx.app(), &st);
+        });
     }
 
     // Submit handler.
@@ -501,7 +505,7 @@ fn main() -> opentui::Result<()> {
                 };
                 if let Some(approved) = approved {
                     let _ = reply.send(approved);
-                    st.prompt.set_text("");
+                    set_prompt(&st, "");
                     st.ui.notice(format!(
                         "{}: {}",
                         if approved { "approved" } else { "denied" },
@@ -522,14 +526,14 @@ fn main() -> opentui::Result<()> {
                     st.history.borrow_mut().push(&line);
                     st.history.borrow_mut().reset();
                     *st.ui.queued.borrow_mut() = Some(line);
-                    st.prompt.set_text("");
+                    set_prompt(&st, "");
                     refresh_detail(&st);
                     schedule(cx.app(), &st);
                     return;
                 }
             }
             if line.starts_with('/') {
-                st.prompt.set_text("");
+                set_prompt(&st, "");
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
                 // A command reports in the transcript. Reveal its output and
@@ -552,12 +556,12 @@ fn main() -> opentui::Result<()> {
                 st.history.borrow_mut().push(&line);
                 st.history.borrow_mut().reset();
                 *st.ui.queued.borrow_mut() = Some(line);
-                st.prompt.set_text("");
+                set_prompt(&st, "");
                 refresh_detail(&st);
                 schedule(cx.app(), &st);
                 return;
             }
-            st.prompt.set_text("");
+            set_prompt(&st, "");
             st.history.borrow_mut().push(&line);
             st.history.borrow_mut().reset();
             start_turn(cx.app(), &st, line);
@@ -611,9 +615,10 @@ fn main() -> opentui::Result<()> {
                     clear_search(&st);
                     schedule(cx.app(), &st);
                 } else if may_clear_draft && !st.prompt.text().trim().is_empty() {
-                    st.prompt.set_text("");
+                    set_prompt(&st, "");
                     st.history.borrow_mut().reset();
                     refresh_detail(&st);
+                    schedule(cx.app(), &st);
                 } else {
                     check(cx, st.footer.leave());
                     cx.quit();
@@ -655,15 +660,17 @@ fn main() -> opentui::Result<()> {
                 cx.stop_propagation();
             } else if key.matches("ctrl+p") {
                 if let Some(text) = st.history.borrow_mut().previous(&st.prompt.text()) {
-                    st.prompt.set_text(&text);
+                    set_prompt(&st, &text);
                 }
                 refresh_detail(&st);
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+n") {
                 if let Some(text) = st.history.borrow_mut().next() {
-                    st.prompt.set_text(&text);
+                    set_prompt(&st, &text);
                 }
                 refresh_detail(&st);
+                schedule(cx.app(), &st);
                 cx.stop_propagation();
             } else if key.matches("ctrl+g") {
                 st.ui.begin_background();
@@ -956,7 +963,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
         st.ui.finish_discard();
         if let Some(text) = st.ui.queued.borrow_mut().take() {
             if st.prompt.text().trim().is_empty() {
-                st.prompt.set_text(&text);
+                set_prompt(st, &text);
             }
         }
         refresh_detail(st);
@@ -1025,7 +1032,7 @@ fn handle_done(st: &AppState, result: Result<harmus_core::agent::TurnOutcome, St
         // A queued prompt was not run; put it back so it is not lost.
         if let Some(text) = st.ui.queued.borrow_mut().take() {
             if st.prompt.text().trim().is_empty() {
-                st.prompt.set_text(&text);
+                set_prompt(st, &text);
             }
             st.ui.notice("the queued message is back in the input box");
         }
@@ -1384,7 +1391,7 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
             st.ui.begin_clear();
             if let Some(text) = queued {
                 if st.prompt.text().trim().is_empty() {
-                    st.prompt.set_text(&text);
+                    set_prompt(st, &text);
                 }
             }
             st.ui.request_replay();
@@ -1452,14 +1459,32 @@ fn footer_layout(height: u16) -> FooterLayout {
     }
 }
 
+fn prompt_row_count(text: &str) -> u16 {
+    text.split('\n').count().max(1) as u16
+}
+
+fn prompt_rows(st: &AppState) -> u16 {
+    prompt_row_count(&st.prompt.text())
+}
+
+fn set_prompt(st: &AppState, text: impl AsRef<str>) {
+    st.prompt.set_text(text);
+    apply_layout(st);
+}
+
 fn apply_layout(st: &AppState) {
     let (_width, height) = st.footer.terminal_size();
     let layout = footer_layout(height);
-    let _ = st.prompt.height(layout.prompt_height);
+    let rows = prompt_rows(st).min(layout.prompt_height).max(1);
+    if st.prompt_rows.replace(rows) != rows {
+        let _ = st.prompt.height(rows);
+    }
     let _ = st.status.visible(layout.show_status);
     let _ = st.detail.visible(layout.show_detail);
-    if st.footer.footer_height() != layout.footer_height {
-        let _ = st.footer.set_footer_height(layout.footer_height);
+    let footer_height = layout.footer_height - (layout.prompt_height - rows);
+    if st.footer.footer_height() != footer_height {
+        let _ = st.footer.set_footer_height(footer_height);
+        st.ui.request_replay();
     }
     refresh_detail(st);
 }
@@ -1656,13 +1681,13 @@ fn refresh_detail(st: &AppState) {
         let queued = if queued.is_some() { " · queued" } else { "" };
         if width < 56 {
             format!(
-                " y/n: {} · Esc cancels",
-                truncate_chars(&command, width.saturating_sub(22) as usize)
+                " y/n: {} · Esc cancels{queued}",
+                truncate_chars(&command, (width as usize).saturating_sub(29 + queued.len()))
             )
         } else {
             format!(
                 " approval: {} — y/n + Enter{queued} · Esc cancels",
-                truncate_chars(&command, width.saturating_sub(34) as usize)
+                truncate_chars(&command, (width as usize).saturating_sub(40 + queued.len()))
             )
         }
     } else if st.ui.running.get() {
@@ -1791,14 +1816,10 @@ fn write_viewport(
     };
     let mut window = Vec::with_capacity(visible);
     if total < visible {
-        let padding = visible - total;
-        if follow {
-            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
-            window.extend(rows.iter().cloned());
-        } else {
-            window.extend(rows.iter().cloned());
-            window.extend(std::iter::repeat_with(StyledLine::default).take(padding));
-        }
+        // Short conversations start at the top; only a full viewport follows
+        // the bottom of the transcript.
+        window.extend(rows.iter().cloned());
+        window.extend(std::iter::repeat_with(StyledLine::default).take(visible - total));
     } else {
         window.extend(rows[top..top + visible].iter().cloned());
     }
@@ -2487,6 +2508,15 @@ mod tests {
             transcript.push(Entry::new(EntryKind::User, "", "hello"));
         }
         ui
+    }
+
+    #[test]
+    fn prompt_rows_count_logical_lines() {
+        assert_eq!(prompt_row_count(""), 1);
+        assert_eq!(prompt_row_count("one"), 1);
+        assert_eq!(prompt_row_count("one\ntwo"), 2);
+        assert_eq!(prompt_row_count("one\n"), 2);
+        assert_eq!(prompt_row_count("one\ntwo\nthree\nfour"), 4);
     }
 
     #[test]

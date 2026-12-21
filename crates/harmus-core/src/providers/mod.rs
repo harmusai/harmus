@@ -108,6 +108,96 @@ fn retryable_status(code: u16) -> bool {
     code == 429 || (500..600).contains(&code)
 }
 
+/// Maximum characters of a provider error body shown in the transcript.
+/// Provider messages are usually much shorter; this only stops a proxy or
+/// gateway from dumping an HTML page into the conversation.
+const ERROR_DETAIL_LIMIT: usize = 600;
+
+/// Summarize a provider error body for the transcript. JSON error envelopes
+/// from OpenAI, Anthropic, and Google all expose a message plus optional
+/// type/code/status fields; non-JSON bodies are compacted to one line.
+fn provider_error_detail(body: &str) -> String {
+    let body = body.trim();
+    if body.is_empty() {
+        return String::new();
+    }
+    let detail = match serde_json::from_str::<Value>(body) {
+        Ok(value) => {
+            let error = value.get("error").unwrap_or(&value);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| error.as_str())
+                .or_else(|| value.get("message").and_then(Value::as_str));
+            if let Some(message) = message {
+                let mut detail = collapse_whitespace(message);
+                let mut fields = Vec::new();
+                for key in ["type", "code", "status"] {
+                    if let Some(value) = error.get(key).and_then(Value::as_str) {
+                        fields.push(format!("{key}: {value}"));
+                    } else if let Some(value) = error.get(key).and_then(Value::as_u64) {
+                        fields.push(format!("{key}: {value}"));
+                    }
+                }
+                if !fields.is_empty() {
+                    detail.push_str(" (");
+                    detail.push_str(&fields.join(", "));
+                    detail.push(')');
+                }
+                detail
+            } else {
+                collapse_whitespace(&serde_json::to_string(&value).unwrap_or_else(|_| body.into()))
+            }
+        }
+        Err(_) => collapse_whitespace(body),
+    };
+    let detail = crate::security::redact_secrets(&detail);
+    truncate_chars(&detail, ERROR_DETAIL_LIMIT)
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str(" … [truncated]");
+    out
+}
+
+fn status_error_message(
+    provider: &str,
+    code: u16,
+    retry_after: Option<Duration>,
+    detail: &str,
+) -> String {
+    let mut message = match code {
+        401 | 403 => format!(
+            "{provider} authentication failed ({code}); check the API key for this provider."
+        ),
+        404 => format!("{provider} endpoint not found ({code}); check the provider baseUrl."),
+        429 => match retry_after {
+            Some(delay) => format!(
+                "{provider} rate limit reached (429); retry after {}s.",
+                delay.as_secs()
+            ),
+            None => format!("{provider} rate limit reached (429)."),
+        },
+        500..=599 => format!(
+            "{provider} server error ({code}); the provider may be temporarily unavailable."
+        ),
+        _ => format!("{provider} error {code}."),
+    };
+    if !detail.is_empty() {
+        message.push_str("\nprovider detail: ");
+        message.push_str(detail);
+    }
+    message
+}
+
 /// Classify a ureq error: retryable, message, and any server-provided delay.
 fn classify_error(provider: &str, error: ureq::Error) -> (bool, String, Option<Duration>) {
     match error {
@@ -117,21 +207,9 @@ fn classify_error(provider: &str, error: ureq::Error) -> (bool, String, Option<D
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .map(Duration::from_secs);
             let body = response.into_string().unwrap_or_default();
-            let body = crate::util::truncate_str(&crate::security::redact_secrets(&body), 2000);
-            let retryable = retryable_status(code);
-            let message = match code {
-                401 | 403 => format!(
-                    "{provider} authentication failed ({code}); check the API key for this provider. {body}"
-                ),
-                404 => format!("{provider} endpoint not found ({code}); check the provider baseUrl. {body}"),
-                429 => {
-                    let wait = retry_after.map(|d| format!(" retry after {}s.", d.as_secs())).unwrap_or_default();
-                    format!("{provider} rate limit reached (429);{wait} {body}")
-                }
-                500..=599 => format!("{provider} server error ({code}); the provider may be temporarily unavailable. {body}"),
-                _ => format!("{provider} error {code}: {body}"),
-            };
-            (retryable, message, retry_after)
+            let detail = provider_error_detail(&body);
+            let message = status_error_message(provider, code, retry_after, &detail);
+            (retryable_status(code), message, retry_after)
         }
         ureq::Error::Transport(t) => {
             let message = format!("{provider} transport error: {t}");
@@ -412,5 +490,51 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(lines, vec!["{\"a\":1}"]);
+    }
+
+    #[test]
+    fn error_detail_reads_json_envelopes() {
+        let openai = provider_error_detail(
+            r#"{"error":{"message":"invalid API key","type":"invalid_request_error","code":"invalid_api_key"}}"#,
+        );
+        assert_eq!(
+            openai,
+            "invalid API key (type: invalid_request_error, code: invalid_api_key)"
+        );
+        let google = provider_error_detail(
+            r#"{"error":{"code":400,"message":"bad request","status":"INVALID_ARGUMENT"}}"#,
+        );
+        assert_eq!(google, "bad request (code: 400, status: INVALID_ARGUMENT)");
+    }
+
+    #[test]
+    fn error_detail_compacts_multiline_bodies() {
+        let detail = provider_error_detail("  gateway\n\nfailed\n  upstream  ");
+        assert_eq!(detail, "gateway failed upstream");
+    }
+
+    #[test]
+    fn error_detail_redacts_and_truncates() {
+        let detail = provider_error_detail(&format!(
+            "failed with Bearer abcdefghijklmnop and {}",
+            "x".repeat(ERROR_DETAIL_LIMIT * 2)
+        ));
+        assert!(!detail.contains("abcdefghijklmnop"), "{detail}");
+        assert!(detail.contains("[redacted]"), "{detail}");
+        assert!(detail.contains("[truncated]"), "{detail}");
+        assert!(detail.chars().count() <= ERROR_DETAIL_LIMIT + 16);
+    }
+
+    #[test]
+    fn status_messages_keep_codes_and_guidance() {
+        let auth = status_error_message("openai", 401, None, "invalid key");
+        assert!(auth.contains("authentication failed (401)"), "{auth}");
+        assert!(auth.contains("provider detail: invalid key"), "{auth}");
+        let rate = status_error_message("openai", 429, Some(Duration::from_secs(7)), "slow down");
+        assert!(rate.contains("rate limit reached (429)"), "{rate}");
+        assert!(rate.contains("retry after 7s"), "{rate}");
+        let server = status_error_message("anthropic", 503, None, "maintenance");
+        assert!(server.contains("server error (503)"), "{server}");
+        assert!(server.contains("provider detail: maintenance"), "{server}");
     }
 }

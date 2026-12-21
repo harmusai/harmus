@@ -230,12 +230,20 @@ impl Entry {
             EntryKind::Error => prefixed(
                 self.text
                     .lines()
-                    .map(|line| StyledLine::plain(line, StyleKey::Error))
+                    .enumerate()
+                    .map(|(index, line)| {
+                        let style = if index == 0 {
+                            StyleKey::Error
+                        } else {
+                            StyleKey::Muted
+                        };
+                        StyledLine::plain(line, style)
+                    })
                     .collect(),
                 "✗ ",
                 StyleKey::Error,
                 "  ",
-                StyleKey::Error,
+                StyleKey::Muted,
             ),
             EntryKind::Verification { ok } => {
                 let (mark, style) = if *ok {
@@ -662,6 +670,19 @@ mod tests {
         assert_eq!(rows[0], "✗ boom");
         assert_eq!(rows[1], "  ");
         assert_eq!(rows[2], "  Recovery: retry");
+    }
+
+    #[test]
+    fn error_details_are_muted_after_the_summary() {
+        let entry = Entry::new(
+            EntryKind::Error,
+            "",
+            "provider failed\nprovider detail: bad key\n\nRecovery: retry",
+        );
+        let lines = entry.lines(false);
+        assert_eq!(lines[0].spans.last().unwrap().style, StyleKey::Error);
+        assert_eq!(lines[1].spans.last().unwrap().style, StyleKey::Muted);
+        assert_eq!(lines[3].spans.last().unwrap().style, StyleKey::Muted);
     }
 
     #[test]

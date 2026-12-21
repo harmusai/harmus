@@ -10,11 +10,11 @@ use harmus_core::providers::openai_compat::OpenAiCompatibleProvider;
 use harmus_core::providers::{ChatRequest, Provider};
 use harmus_core::types::{Message, StreamEvent};
 
-fn serve(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
+fn serve_statuses(responses: Vec<(u16, &'static str)>) -> (String, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
     let addr = listener.local_addr().expect("test server address");
     let handle = thread::spawn(move || {
-        for body in bodies {
+        for (status, body) in responses {
             let (mut stream, _) = listener.accept().expect("accept request");
             let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
             let mut content_length = 0usize;
@@ -33,8 +33,16 @@ fn serve(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
             reader
                 .read_exact(&mut request_body)
                 .expect("read request body");
+            let reason = match status {
+                401 => "Unauthorized",
+                429 => "Too Many Requests",
+                500 => "Internal Server Error",
+                502 => "Bad Gateway",
+                503 => "Service Unavailable",
+                _ => "OK",
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -45,6 +53,10 @@ fn serve(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
         }
     });
     (format!("http://{addr}"), handle)
+}
+
+fn serve(bodies: Vec<&'static str>) -> (String, thread::JoinHandle<()>) {
+    serve_statuses(bodies.into_iter().map(|body| (200, body)).collect())
 }
 
 fn request<'a>(messages: &'a [Message], system: &'a str) -> ChatRequest<'a> {
@@ -246,6 +258,81 @@ fn google_rejects_an_empty_stream() {
     let messages = [Message::user_text("hi")];
     let (result, _) = collect(&provider, &messages);
     assert!(result.unwrap_err().contains("without a response"));
+    server.join().unwrap();
+}
+
+#[test]
+fn openai_authentication_error_is_concise_and_redacted() {
+    let body = r#"{"error":{"message":"invalid API key sk-abcdefghijklmnopqrstuvwx","type":"authentication_error"}}"#;
+    let (base, server) = serve_statuses(vec![(401, body)]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        format!("{base}/v1"),
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let messages = [Message::user_text("hi")];
+    let (result, _) = collect(&provider, &messages);
+    let error = result.unwrap_err();
+    assert!(error.contains("authentication failed (401)"), "{error}");
+    assert!(
+        error.contains("provider detail: invalid API key"),
+        "{error}"
+    );
+    assert!(error.contains("type: authentication_error"), "{error}");
+    assert!(!error.contains("sk-abcdefghijklmnopqrstuvwx"), "{error}");
+    assert!(!error.contains("\"error\""), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn openai_server_error_retries_and_reports_detail() {
+    let body = r#"{"error":{"message":"simulated outage","type":"server_error"}}"#;
+    let (base, server) = serve_statuses(vec![(503, body), (503, body), (503, body)]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        format!("{base}/v1"),
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let messages = [Message::user_text("hi")];
+    let (result, _) = collect(&provider, &messages);
+    let error = result.unwrap_err();
+    assert!(error.contains("server error (503)"), "{error}");
+    assert!(
+        error.contains("provider detail: simulated outage"),
+        "{error}"
+    );
+    assert!(!error.contains("\"error\""), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn openai_compacts_a_multiline_gateway_error() {
+    let body =
+        "<html>\n<head><title>bad gateway</title></head>\n<body>upstream failed</body>\n</html>";
+    let (base, server) = serve_statuses(vec![(502, body), (502, body), (502, body)]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        format!("{base}/v1"),
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let messages = [Message::user_text("hi")];
+    let (result, _) = collect(&provider, &messages);
+    let error = result.unwrap_err();
+    assert!(error.contains("server error (502)"), "{error}");
+    assert!(
+        error.contains("provider detail: <html> <head><title>bad gateway</title></head> <body>upstream failed</body> </html>"),
+        "{error}"
+    );
+    assert_eq!(error.matches('\n').count(), 1, "{error}");
     server.join().unwrap();
 }
 

@@ -25,8 +25,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Counts read `1 turn`, `2 turns` instead of `1 turn(s)` in the TUI, `ask`,
   `plugins`, completion reports, and subagent summaries
 - Tool calls report their duration for tools other than `bash`
-- Short transcripts are bottom-aligned above the prompt, with the banner kept
-  visible, instead of leaving a gap above the prompt
+- Short conversations start at the top of the transcript, and the composer
+  grows from one line to three as the prompt gains lines, keeping the footer
+  compact while still showing multiline drafts
 - Strings, keywords, numbers, and comments use distinct colors in code blocks
 - A non-zero shell exit shows `✗` and keeps the exit status and final output
   lines visible in the collapsed view
@@ -64,6 +65,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The status line keeps `awaiting approval` visible if an approval arrives as a
   turn settles, and the scrolled row count refreshes when a turn ends without
   moving the viewport
+- The approval footer keeps `y/n`, the queued marker, and `Esc cancels` visible
+  at 80 columns instead of truncating the controls after the command
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
 - Small terminals keep two transcript rows down to five terminal rows (one at
