@@ -76,6 +76,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reports that a message is already queued, instead of replacing the first one
 - Cancelling while a prompt is queued and a separate draft is in the composer
   restores the queued prompt and keeps the draft in input history
+- Multi-line drafts grow the composer up to eight rows on taller terminals,
+  while keeping at least eight rows for the transcript
 - Search highlights accented text and jumps to the wrapped transcript row;
   Home and PageUp on a transcript that fits the window return to follow mode
 - Small terminals keep two transcript rows down to five terminal rows (one at

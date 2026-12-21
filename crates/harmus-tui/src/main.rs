@@ -1489,6 +1489,12 @@ fn footer_layout(height: u16) -> FooterLayout {
     }
 }
 
+/// Cap the composer at eight rows while keeping at least eight terminal rows
+/// for the transcript on taller screens.
+fn prompt_row_limit(height: u16, layout: FooterLayout) -> u16 {
+    height.saturating_sub(8).min(8).max(layout.prompt_height)
+}
+
 fn prompt_row_count(text: &str) -> u16 {
     text.split('\n').count().max(1) as u16
 }
@@ -1522,7 +1528,7 @@ fn set_prompt(st: &AppState, text: impl AsRef<str>) {
 fn apply_layout(st: &AppState) {
     let (_width, height) = st.footer.terminal_size();
     let layout = footer_layout(height);
-    let rows = prompt_rows(st).min(layout.prompt_height).max(1);
+    let rows = prompt_rows(st).min(prompt_row_limit(height, layout)).max(1);
     if st.prompt_rows.replace(rows) != rows {
         let _ = st.prompt.height(rows);
     }
@@ -2602,6 +2608,18 @@ mod tests {
         assert_eq!(ui.take_queued().as_deref(), Some("next"));
         assert!(ui.queued.try_borrow().is_ok());
         assert_eq!(ui.take_queued(), None);
+    }
+
+    #[test]
+    fn prompt_row_limit_grows_with_the_terminal() {
+        for height in [4, 8, 9, 12, 24, 40] {
+            let limit = prompt_row_limit(height, footer_layout(height));
+            assert!(limit >= footer_layout(height).prompt_height);
+            assert!(limit <= 8);
+            assert!(
+                height.saturating_sub(limit) >= 8 || limit == footer_layout(height).prompt_height
+            );
+        }
     }
 
     #[test]
