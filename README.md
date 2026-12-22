@@ -49,7 +49,7 @@ ARM64. Windows currently uses the CLI (`harmus ask`, `harmus review`) while
 the TUI is built from source on Unix hosts.
 
 ```sh
-sh install.sh --tag v0.4.0      # explicit release
+sh install.sh --tag v0.5.0      # explicit release
 sh install.sh --source          # force a source build
 sh install.sh --prebuilt        # fail instead of falling back
 ```
@@ -89,7 +89,7 @@ It is built as three layers, each in the language best suited to the job:
 
 | Layer | Language | Role |
 | --- | --- | --- |
-| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, planning, context compaction, verification, tools (`read` `write` `edit` `apply_patch` `bash` `glob` `grep` `ls` `git` `diagnostics` `find_symbol` `test`), sessions, markdown context loading, `.harmusignore`, model providers |
+| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, planning, context compaction, verification, tools (`read` `write` `edit` `apply_patch` `bash` `glob` `grep` `ls` `git` `diagnostics` `find_symbol` `project` `test` `verify` `update_plan`), sessions, markdown context loading, `.harmusignore`, model providers |
 | [`crates/harmus-tui`](crates/harmus-tui) | Rust + OpenTUI | The interactive terminal interface |
 | [`packages/harmus`](packages/harmus) | TypeScript + Bun | The `harmus` CLI: command routing, configuration, plugin runtime, model catalog |
 
@@ -237,7 +237,7 @@ The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packa
 | `harmus sessions [list\|show\|search\|resume\|rename\|delete]` | Saved sessions and transcripts |
 | `harmus plugins [list\|info\|enable\|disable\|validate\|config\|create\|run]` | Plugin management |
 | `harmus config [get\|set]` | Settings (`~/.harmus/config.json`, `.harmus/settings.json`) |
-| `harmus doctor` | Environment check and offline self-test |
+| `harmus doctor [--network]` | Environment, terminal, workspace, provider, and plugin checks plus an offline self-test; `--network` adds one real model request |
 | `harmus version` | Print the version |
 
 Details in [docs/cli-reference.md](docs/cli-reference.md).
@@ -258,6 +258,28 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
   wrote them, and never runs destructive Git commands.
 - Experimental subagents are disabled by default, cannot delegate again, and
   inherit the parent's approval policy.
+
+## Troubleshooting
+
+Start with `harmus doctor`. It reports the Bun and Rust binaries, terminal
+capability, workspace permissions, model and provider configuration, detected
+checks, and plugin load errors without printing secrets. Add `--network` to
+send one real request to the configured model.
+
+- **The TUI exits with "stdin and stdout must both be an interactive terminal"**:
+  it was started through a pipe or a supervisor without a PTY. Run it from an
+  interactive shell, or use `ssh -t` for a remote session.
+- **The TUI reports `EIO` / `output transport failed`**: the terminal or SSH
+  connection closed. The session is saved; reconnect and run
+  `harmus tui --continue`.
+- **A provider returns 401/403/404**: check the key and base URL in
+  `harmus doctor`; the message names the provider and the missing setting.
+- **Checks do not run**: run `harmus verify` to see the detected commands, and
+  set `verify.commands` or `verify.testCommands` in `.harmus/settings.json` if
+  detection missed your toolchain.
+
+More detail, including terminal recovery commands, is in
+[docs/cli-reference.md](docs/cli-reference.md#terminal-troubleshooting).
 
 ## Development
 

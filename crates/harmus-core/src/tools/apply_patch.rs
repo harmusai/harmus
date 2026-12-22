@@ -35,15 +35,6 @@ impl Tool for ApplyPatchTool {
             Err(e) => return ToolResult::err(e),
         };
 
-        struct Pending {
-            path: std::path::PathBuf,
-            before: Option<String>,
-            after: Option<String>,
-            action: &'static str,
-            added: usize,
-            removed: usize,
-        }
-
         let mut pending: Vec<Pending> = Vec::new();
         for file in &files {
             let rel = match file.path() {
@@ -88,6 +79,9 @@ impl Tool for ApplyPatchTool {
                 });
             } else {
                 let action = if file.is_new() { "created" } else { "updated" };
+                if let Err(e) = validate_new_content(before.as_deref(), &applied.text) {
+                    return ToolResult::err(format!("apply_patch: `{rel}`: {e}"));
+                }
                 pending.push(Pending {
                     path,
                     before,
@@ -99,26 +93,37 @@ impl Tool for ApplyPatchTool {
             }
         }
 
+        // Apply every file or none. A failure part-way through rolls back the
+        // files already written, so a multi-file patch never leaves a partial
+        // edit behind.
+        let mut written: Vec<usize> = Vec::new();
         let mut lines = Vec::new();
-        for item in &pending {
+        for (index, item) in pending.iter().enumerate() {
             let result = match &item.after {
-                Some(after) => crate::util::write_atomic(&item.path, after.as_bytes())
-                    .map_err(|e| format!("cannot write {}: {e}", item.path.display())),
+                Some(after) => write_text_verified(&item.path, after),
                 None => std::fs::remove_file(&item.path)
                     .map_err(|e| format!("cannot delete {}: {e}", item.path.display())),
             };
             if let Err(e) = result {
+                let rollback = rollback(&pending, &written);
                 let mut out = lines.join("\n");
                 out.push_str(&format!("\napply_patch: {e}"));
+                if written.is_empty() {
+                    out.push_str("\nno files were changed");
+                } else if rollback.is_empty() {
+                    out.push_str(&format!(
+                        "\nrolled back {} previously written file(s)",
+                        written.len()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "\nrollback incomplete; check these files: {}",
+                        rollback.join(", ")
+                    ));
+                }
                 return ToolResult::err(out);
             }
-            ctx.record_change(
-                &item.path,
-                item.action,
-                "apply_patch",
-                item.before.as_deref(),
-                item.after.as_deref(),
-            );
+            written.push(index);
             lines.push(format!(
                 "{} {} (+{} -{})",
                 item.action,
@@ -127,9 +132,49 @@ impl Tool for ApplyPatchTool {
                 item.removed
             ));
         }
+        for item in &pending {
+            ctx.record_change(
+                &item.path,
+                item.action,
+                "apply_patch",
+                item.before.as_deref(),
+                item.after.as_deref(),
+            );
+        }
         lines.push(format!("{} file(s) changed", pending.len()));
         ToolResult::ok(lines.join("\n"))
     }
+}
+
+/// One validated file update waiting to be written.
+struct Pending {
+    path: std::path::PathBuf,
+    before: Option<String>,
+    after: Option<String>,
+    action: &'static str,
+    added: usize,
+    removed: usize,
+}
+
+/// Restore already-written files after a later write failed. Returns the
+/// paths that could not be restored.
+fn rollback(pending: &[Pending], written: &[usize]) -> Vec<String> {
+    let mut problems = Vec::new();
+    for index in written.iter().rev() {
+        let item = &pending[*index];
+        let result = match &item.before {
+            Some(before) => crate::util::write_atomic(&item.path, before.as_bytes()),
+            None => match std::fs::remove_file(&item.path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
+        if let Err(e) = result {
+            problems.push(format!("{} ({e})", item.path.display()));
+        }
+    }
+    problems
 }
 
 #[cfg(test)]
@@ -174,6 +219,34 @@ mod tests {
         let r = ApplyPatchTool.execute(&json!({ "patch": patch }), &ctx);
         assert!(r.error);
         assert!(!dir.join("b.txt").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_write_rolls_back_earlier_files() {
+        let (dir, ctx) = setup();
+        // Make `blocked` a file so creating `blocked/out.txt` fails.
+        std::fs::write(dir.join("blocked"), "not a directory").unwrap();
+        let patch = "--- /dev/null\n+++ b/ok.txt\n@@ -0,0 +1,1 @@\n+ok\n--- /dev/null\n+++ b/blocked/out.txt\n@@ -0,0 +1,1 @@\n+x\n";
+        let r = ApplyPatchTool.execute(&json!({ "patch": patch }), &ctx);
+        assert!(r.error, "{}", r.output);
+        assert!(r.output.contains("rolled back"), "{}", r.output);
+        assert!(
+            !dir.join("ok.txt").exists(),
+            "the first file must be restored"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_conflict_markers_introduced_by_a_patch() {
+        let (dir, ctx) = setup();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let patch = "--- a/a.txt\n+++ b/a.txt\n@@ -1,1 +1,2 @@\n one\n+<<<<<<< HEAD\n";
+        let r = ApplyPatchTool.execute(&json!({ "patch": patch }), &ctx);
+        assert!(r.error);
+        assert!(r.output.contains("conflict markers"), "{}", r.output);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }

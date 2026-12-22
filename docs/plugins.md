@@ -181,7 +181,8 @@ never break the agent loop.
 
 - Tool names are global across the session: don't collide with built-ins
   (`read`, `write`, `edit`, `apply_patch`, `bash`, `glob`, `grep`, `ls`,
-  `git`, `diagnostics`, `find_symbol`, `test`) — Harmus
+  `git`, `diagnostics`, `find_symbol`, `project`, `test`, `verify`,
+  `update_plan`) — Harmus
   rejects colliding tools at load time.
 - Tool outputs are model-facing text: return compact, structured data.
   Throw and it becomes an error result the model can recover from.

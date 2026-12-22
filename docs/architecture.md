@@ -50,6 +50,13 @@ transcript. Cancellation sets an atomic flag that the provider checks between
 stream chunks; the worker returns `cancelled`, the UI shows a neutral notice,
 and the session is ready for the next turn.
 
+Before OpenTUI is initialized, `harmus-tui` verifies that stdin and stdout are
+TTYs and exits with code 2 and an actionable message otherwise. If the PTY
+disappears mid-session (SSH hangup, terminal closed), the native drain fails
+with EIO; the UI reports that the session was saved and can be resumed with
+`--continue`. `harmus-tui version` and `--help` work without a TTY, so binary
+discovery and `doctor` can probe the executable.
+
 ## The JSON-RPC protocol
 
 The TS CLI spawns `harmus-core rpc` and speaks JSON-RPC 2.0 over stdio,
@@ -102,7 +109,10 @@ One `session.send` request:
 3. the provider streams a response — text deltas are events;
 4. tool calls execute sequentially (built-in in Rust, plugin tools via the
    callback above); results return as tool-result blocks;
-5. repeated identical calls, repeated error/call cycles, the turn cap
+5. tool arguments are parsed leniently (code fences, prose around the
+   object, trailing commas); unrepairable arguments return a clear error
+   so the model can retry instead of running a tool with empty input.
+   Repeated identical calls, repeated error/call cycles, the turn cap
    (`maxTurns`, default 48), and the per-turn deadline (`turnTimeout`)
    stop runaway loops; cancellation is checked between calls and while a
    shell command runs;
@@ -114,8 +124,9 @@ One `session.send` request:
    messages are replaced by a summary while recent messages, the task
    summary, and the system prompt are preserved;
 9. if verification is requested and files changed, project checks run and
-   the result is attached to the turn — the CLI never reports an
-   unverified change as verified;
+   the result is attached to the turn. Edits made after a successful run
+   invalidate the verification, so a corrective edit forces the checks to
+   run again; the CLI never reports an unverified change as verified;
 10. the turn ends with a completion report: goal, files, commands,
     verification, plan, and remaining issues.
 
@@ -136,7 +147,10 @@ One trait, four protocol implementations:
 
 Everything streams; everything supports tool calling; `models.list`
 probes each provider live and falls back to a curated catalog when
-unreachable.
+unreachable. Requests retry transient failures (429, 5xx, transport errors)
+with bounded backoff and honor `Retry-After`. Authentication, missing
+endpoint, rate-limit, and server errors are reported with provider-specific
+guidance, and stream interruptions are distinguished from empty completions.
 
 ## OpenTUI notes
 

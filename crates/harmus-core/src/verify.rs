@@ -72,7 +72,7 @@ pub fn detect(root: &Path, settings: &VerifySettings) -> ProjectProfile {
             vec!["go test ./...".to_string()],
         ),
         ProjectKind::Python => python_commands(root),
-        ProjectKind::Unknown => (Vec::new(), Vec::new()),
+        ProjectKind::Unknown => make_commands(root),
     };
 
     if !settings.commands.is_empty() {
@@ -127,7 +127,7 @@ fn node_commands(root: &Path) -> (Vec<String>, Vec<String>) {
         "npm run --silent"
     };
     let mut verify = Vec::new();
-    for name in ["typecheck", "lint", "check"] {
+    for name in ["typecheck", "lint", "check", "build"] {
         if scripts.contains_key(name) {
             verify.push(format!("{runner} {name}"));
         }
@@ -165,10 +165,40 @@ fn python_commands(root: &Path) -> (Vec<String>, Vec<String>) {
     if has_tests {
         if command_exists("pytest") {
             test.push("pytest -q".to_string());
-        } else if command_exists("python") || command_exists("python3") {
+        } else if command_exists("python3") {
+            test.push("python3 -m pytest -q".to_string());
+        } else if command_exists("python") {
             test.push("python -m pytest -q".to_string());
         }
     }
+    (verify, test)
+}
+
+/// Fall back to a Makefile when no language manifest is present. Only the
+/// conventional `check`/`lint` and `test` targets are used.
+fn make_commands(root: &Path) -> (Vec<String>, Vec<String>) {
+    let Ok(text) = std::fs::read_to_string(root.join("Makefile")) else {
+        return (Vec::new(), Vec::new());
+    };
+    let has_target = |name: &str| {
+        text.lines().any(|line| {
+            line.strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .is_some()
+        })
+    };
+    let verify = if has_target("check") {
+        vec!["make check".to_string()]
+    } else if has_target("lint") {
+        vec!["make lint".to_string()]
+    } else {
+        Vec::new()
+    };
+    let test = if has_target("test") {
+        vec!["make test".to_string()]
+    } else {
+        Vec::new()
+    };
     (verify, test)
 }
 
@@ -423,6 +453,34 @@ mod tests {
         );
         assert_eq!(report.commands.len(), 2);
         assert!(!report.ok);
+    }
+
+    #[test]
+    fn detects_node_build_scripts_and_the_bun_runner() {
+        let dir = std::env::temp_dir().join(format!("harmus-node-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"packageManager":"bun@1.2.0","scripts":{"build":"tsc --noEmit","test":"bun test"}}"#,
+        )
+        .unwrap();
+        let profile = detect(&dir, &VerifySettings::default());
+        assert_eq!(profile.kind, ProjectKind::Node);
+        assert_eq!(profile.verify_commands, vec!["bun run build"]);
+        assert_eq!(profile.test_commands, vec!["bun run test"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detects_make_targets_when_no_language_manifest_exists() {
+        let dir = std::env::temp_dir().join(format!("harmus-make-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Makefile"), "check:\n\ttrue\n\ntest:\n\ttrue\n").unwrap();
+        let profile = detect(&dir, &VerifySettings::default());
+        assert_eq!(profile.kind, ProjectKind::Unknown);
+        assert_eq!(profile.verify_commands, vec!["make check"]);
+        assert_eq!(profile.test_commands, vec!["make test"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

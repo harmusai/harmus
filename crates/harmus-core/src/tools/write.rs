@@ -43,6 +43,16 @@ impl Tool for WriteTool {
         }
         let before = std::fs::read_to_string(&path).ok();
         let existed = before.is_some();
+        if let Err(e) = validate_new_content(before.as_deref(), &content) {
+            return ToolResult::err(format!("write: {e}"));
+        }
+        if before.as_deref() == Some(content.as_str()) {
+            return ToolResult::ok(format!(
+                "{} is already up to date ({} lines)",
+                path.display(),
+                content.lines().count()
+            ));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
                 return ToolResult::err(format!(
@@ -51,7 +61,7 @@ impl Tool for WriteTool {
                 ));
             }
         }
-        match crate::util::write_atomic(&path, content.as_bytes()) {
+        match write_text_verified(&path, &content) {
             Ok(()) => {
                 ctx.record_change(
                     &path,
@@ -90,6 +100,33 @@ mod tests {
             std::fs::read_to_string(dir.join("nested/deep/file.txt")).unwrap(),
             "hello"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn identical_content_is_reported_as_unchanged() {
+        let dir = std::env::temp_dir().join(format!("harmus-write-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "hello\n").unwrap();
+        let ctx = ToolCtx::new(dir.clone(), dir.clone());
+        let r = WriteTool.execute(&json!({ "path": "f.txt", "content": "hello\n" }), &ctx);
+        assert!(!r.error, "{}", r.output);
+        assert!(r.output.contains("already up to date"), "{}", r.output);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_to_write_conflict_markers() {
+        let dir = std::env::temp_dir().join(format!("harmus-write-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = ToolCtx::new(dir.clone(), dir.clone());
+        let r = WriteTool.execute(
+            &json!({ "path": "f.txt", "content": "<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\n" }),
+            &ctx,
+        );
+        assert!(r.error);
+        assert!(r.output.contains("conflict markers"), "{}", r.output);
+        assert!(!dir.join("f.txt").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

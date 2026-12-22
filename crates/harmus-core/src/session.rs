@@ -17,7 +17,7 @@ use crate::util::short_id;
 use crate::verify::VerificationReport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -93,6 +93,12 @@ pub struct Session {
     pub task_summary: Mutex<Option<String>>,
     /// Files read during this session (absolute path keys).
     read_files: Mutex<HashSet<String>>,
+    /// Content hash the session last observed for a file (from a read or a
+    /// write it performed). Used to refuse overwriting concurrent user edits.
+    known_hashes: Mutex<HashMap<String, String>>,
+    /// Number of recorded changes at the last verification. Comparing counts
+    /// is immune to the one-second resolution of transcript timestamps.
+    verified_change_count: Mutex<Option<usize>>,
     /// Files with uncommitted git changes when the session started.
     pre_dirty: Mutex<HashSet<String>>,
     /// Task workspaces recorded in this session.
@@ -160,6 +166,8 @@ impl Session {
             history_start: AtomicUsize::new(0),
             task_summary: Mutex::new(None),
             read_files: Mutex::new(HashSet::new()),
+            known_hashes: Mutex::new(HashMap::new()),
+            verified_change_count: Mutex::new(None),
             pre_dirty: Mutex::new(HashSet::new()),
             tasks: Mutex::new(Vec::new()),
             current_task: Mutex::new(None),
@@ -201,13 +209,15 @@ impl Session {
             path: path.to_path_buf(),
             name: Mutex::new(transcript.name.clone()),
             plan: Mutex::new(transcript.plan.clone()),
-            changes: Mutex::new(Vec::new()),
-            verification: Mutex::new(None),
+            changes: Mutex::new(transcript.changes.clone()),
+            verification: Mutex::new(transcript.verification.clone()),
             context_window: AtomicU64::new(crate::config::DEFAULT_CONTEXT_WINDOW),
             transcript_count: AtomicUsize::new(transcript.message_count),
             history_start: AtomicUsize::new(0),
             task_summary: Mutex::new(transcript.task_summary.clone()),
             read_files: Mutex::new(HashSet::new()),
+            known_hashes: Mutex::new(HashMap::new()),
+            verified_change_count: Mutex::new(transcript.verified_change_count),
             pre_dirty: Mutex::new(HashSet::new()),
             tasks: Mutex::new(transcript.tasks.clone()),
             current_task: Mutex::new(
@@ -334,6 +344,7 @@ impl Session {
         before: Option<&str>,
         after: Option<&str>,
     ) {
+        self.remember_observed(path, after);
         let task_id = self.current_task_id();
         let change = FileChange {
             path: path.to_string_lossy().to_string(),
@@ -469,9 +480,46 @@ impl Session {
         self.changes.lock().unwrap().clone()
     }
 
-    /// Mark a file as read in this session.
+    /// Mark a file as read in this session and remember the content the
+    /// session actually saw, so a later write can detect concurrent edits.
     pub fn mark_read(&self, path: &Path) {
         self.read_files.lock().unwrap().insert(path_key(path));
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                self.remember_observed(path, Some(&text));
+            }
+        }
+    }
+
+    /// Remember the content hash the session last observed for a path.
+    fn remember_observed(&self, path: &Path, content: Option<&str>) {
+        let key = path_key(path);
+        let mut hashes = self.known_hashes.lock().unwrap();
+        match content {
+            Some(text) => {
+                hashes.insert(key, crate::util::content_hash(text));
+            }
+            None => {
+                hashes.remove(&key);
+            }
+        }
+    }
+
+    /// Whether the file changed on disk since the session last read or wrote
+    /// it. `None` when the session has no observation of the file.
+    pub fn stale_since_read(&self, path: &Path) -> Option<String> {
+        let key = path_key(path);
+        let known = self.known_hashes.lock().unwrap().get(&key).cloned()?;
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let current = crate::util::content_hash(&String::from_utf8_lossy(&bytes));
+                (current != known)
+                    .then(|| "the file changed on disk since you last read or wrote it".to_string())
+            }
+            Err(_) => {
+                Some("the file was removed from disk since you last read or wrote it".to_string())
+            }
+        }
     }
 
     pub fn was_read(&self, path: &Path) -> bool {
@@ -501,14 +549,26 @@ impl Session {
     }
 
     pub fn record_verification(&self, report: &VerificationReport) {
+        let change_count = self.changes.lock().unwrap().len();
         self.append_record(&serde_json::json!({
             "type": "verification",
             "ok": report.ok,
             "skipped": report.skipped,
             "commands": report.commands,
+            "changeCount": change_count,
             "at": report.at,
         }));
         *self.verification.lock().unwrap() = Some(report.clone());
+        *self.verified_change_count.lock().unwrap() = Some(change_count);
+    }
+
+    /// Whether the last verification covers every change recorded so far.
+    pub fn verification_is_current(&self) -> bool {
+        let verified = *self.verified_change_count.lock().unwrap();
+        match verified {
+            Some(count) => count == self.changes.lock().unwrap().len(),
+            None => false,
+        }
     }
 
     pub fn verification(&self) -> Option<VerificationReport> {
@@ -628,6 +688,10 @@ pub struct Transcript {
     pub plan: Option<Plan>,
     pub task_summary: Option<String>,
     pub tasks: Vec<TaskRecord>,
+    pub changes: Vec<FileChange>,
+    pub verification: Option<VerificationReport>,
+    /// Number of changes the recorded verification covered, when known.
+    pub verified_change_count: Option<usize>,
 }
 
 /// A compaction record.
@@ -694,6 +758,40 @@ pub fn load_transcript(path: &Path) -> Result<Transcript, String> {
                     .get("text")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+            }
+            Some("change") => {
+                if let Some(change) = value
+                    .get("change")
+                    .and_then(|v| serde_json::from_value::<FileChange>(v.clone()).ok())
+                {
+                    transcript.changes.push(change);
+                }
+            }
+            Some("verification") => {
+                let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+                let skipped = value
+                    .get("skipped")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let at = value
+                    .get("at")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let commands = value
+                    .get("commands")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                transcript.verification = Some(VerificationReport {
+                    ok,
+                    skipped,
+                    commands,
+                    at,
+                });
+                transcript.verified_change_count = value
+                    .get("changeCount")
+                    .and_then(Value::as_u64)
+                    .map(|count| count as usize);
             }
             Some("task") => {
                 if let Some(task) = value
@@ -1259,6 +1357,84 @@ mod tests {
         assert_eq!(report.restored, vec!["a.txt".to_string()]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
         assert!(s.checkpoint_error().is_none());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resume_restores_changes_and_verification_coverage() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.record_change(Path::new("a.rs"), "modified", "edit", Some("a"), Some("b"));
+        s.record_verification(&VerificationReport::not_run());
+        let resumed = Session::resume(
+            &s.path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        assert_eq!(resumed.changes().len(), 1);
+        assert!(resumed.verification().is_some());
+        assert!(resumed.verification_is_current());
+        resumed.record_change(Path::new("b.rs"), "modified", "edit", Some("a"), Some("b"));
+        assert!(!resumed.verification_is_current());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resume_restores_the_task_summary() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.set_task_summary("finish the parser and run the fixture tests");
+        let resumed = Session::resume(
+            &s.path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.task_summary().as_deref(),
+            Some("finish the parser and run the fixture tests")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn verification_tracks_changes_made_in_the_same_second() {
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        s.record_change(Path::new("a.rs"), "modified", "edit", Some("a"), Some("b"));
+        assert!(!s.verification_is_current());
+        s.record_verification(&VerificationReport::not_run());
+        assert!(s.verification_is_current());
+        s.record_change(Path::new("b.rs"), "modified", "edit", Some("a"), Some("b"));
+        assert!(
+            !s.verification_is_current(),
+            "a change after verification must invalidate it even in the same second"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -98,7 +98,7 @@ async function main(): Promise<number> {
                 case "config":
                         return await cmdConfig(rest);
                 case "doctor":
-                        return await cmdDoctor();
+                        return await cmdDoctor(rest);
                 case "verify": {
                         const result = spawnSync(findCore(), ["verify", ...rest], { stdio: "inherit" });
                         return result.status ?? 1;

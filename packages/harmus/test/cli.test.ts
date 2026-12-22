@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, rmSync, chmodSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cmdTui } from "../src/cli/tui.ts";
+import { providerKeyEnv } from "../src/cli/doctor.ts";
 import {
 	discoverPlugins,
 	discoverPluginReport,
@@ -219,6 +220,15 @@ describe("plugin settings and runtime", () => {
 		expect(escaped.error).toBe(true);
 		expect(escaped.output).toContain("escapes the workspace");
 		rmSync(dir, { recursive: true, force: true });
+	});
+});
+
+describe("doctor helpers", () => {
+	test("maps provider ids to their key environment variables", () => {
+		expect(providerKeyEnv("anthropic")).toBe("ANTHROPIC_API_KEY");
+		expect(providerKeyEnv("google")).toContain("GEMINI_API_KEY");
+		expect(providerKeyEnv("openrouter")).toBe("OPENROUTER_API_KEY");
+		expect(providerKeyEnv("ollama")).toBeNull();
 	});
 });
 

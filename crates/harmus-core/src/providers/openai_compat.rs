@@ -348,7 +348,11 @@ impl Provider for OpenAiCompatibleProvider {
             }
         }
 
-        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+        if !finished
+            && turn.text.is_empty()
+            && turn.tool_calls.is_empty()
+            && turn.usage.input_tokens == 0
+        {
             return Err(super::incomplete_stream(label));
         }
         emit(StreamEvent::Usage(Usage {
@@ -362,6 +366,155 @@ impl Provider for OpenAiCompatibleProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn sse_body(chunks: &[Value]) -> String {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
+    }
+
+    /// Serve one HTTP response per entry, then close the listener.
+    fn serve_n(responses: Vec<(u16, String)>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut data = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            data.extend_from_slice(&buf[..n]);
+                            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let headers = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                                let length = headers
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("content-length:"))
+                                    .and_then(|value| value.trim().parse::<usize>().ok())
+                                    .unwrap_or(0);
+                                if data.len() >= end + 4 + length {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let reason = if status == 200 {
+                    "OK"
+                } else {
+                    "Internal Server Error"
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn provider(base: String) -> OpenAiCompatibleProvider {
+        OpenAiCompatibleProvider::new(
+            "test".into(),
+            base,
+            None,
+            "test-model".into(),
+            Duration::from_secs(5),
+            true,
+        )
+    }
+
+    fn chat(provider: &OpenAiCompatibleProvider) -> Result<crate::types::AssistantTurn, String> {
+        let req = ChatRequest {
+            messages: &[],
+            system: "",
+            tools: &[],
+            max_tokens: 128,
+        };
+        let mut emit = |_event: StreamEvent| {};
+        provider.chat(&req, &mut emit, &AtomicBool::new(false))
+    }
+
+    #[test]
+    fn streams_text_and_assembles_fragmented_tool_calls() {
+        let body = sse_body(&[
+            json!({"choices": [{"delta": {"content": "hel"}}]}),
+            json!({"choices": [{"delta": {"content": "lo"}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{\"path\":"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"a.txt\"}"}}]}}]}),
+            json!({"choices": [{"finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 3, "completion_tokens": 4}}),
+        ]);
+        let provider = provider(serve_n(vec![(200, body)]));
+        let mut deltas = String::new();
+        let req = ChatRequest {
+            messages: &[],
+            system: "",
+            tools: &[],
+            max_tokens: 128,
+        };
+        let mut emit = |event: StreamEvent| {
+            if let StreamEvent::TextDelta(text) = event {
+                deltas.push_str(&text);
+            }
+        };
+        let turn = provider
+            .chat(&req, &mut emit, &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(turn.text, "hello");
+        assert_eq!(deltas, "hello");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "read");
+        assert_eq!(turn.tool_calls[0].input["path"], "a.txt");
+        assert!(turn.tool_calls[0].parse_error.is_none());
+        assert_eq!(turn.usage.input_tokens, 3);
+        assert_eq!(turn.usage.output_tokens, 4);
+    }
+
+    #[test]
+    fn a_finished_empty_response_is_not_a_transport_error() {
+        let body = sse_body(&[json!({"choices": [{"finish_reason": "stop"}]})]);
+        let provider = provider(serve_n(vec![(200, body)]));
+        let turn = chat(&provider).unwrap();
+        assert!(turn.text.is_empty());
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn malformed_tool_arguments_are_preserved_for_the_agent() {
+        let body = sse_body(&[
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call-1", "function": {"name": "read", "arguments": "{bad"}}]}}]}),
+            json!({"choices": [{"finish_reason": "tool_calls"}]}),
+        ]);
+        let provider = provider(serve_n(vec![(200, body)]));
+        let turn = chat(&provider).unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert!(turn.tool_calls[0].parse_error.is_some());
+    }
+
+    #[test]
+    fn transient_server_errors_are_retried() {
+        let ok = sse_body(&[
+            json!({"choices": [{"delta": {"content": "ok"}}]}),
+            json!({"choices": [{"finish_reason": "stop"}]}),
+        ]);
+        let provider = provider(serve_n(vec![
+            (500, "{\"error\":{\"message\":\"temporary\"}}".into()),
+            (200, ok),
+        ]));
+        let turn = chat(&provider).unwrap();
+        assert_eq!(turn.text, "ok");
+    }
 
     #[test]
     fn converts_tool_messages() {
