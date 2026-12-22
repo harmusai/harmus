@@ -301,6 +301,7 @@ pub fn apply_hunks(
     hunks: &[Hunk],
     no_final_newline: bool,
 ) -> Result<AppliedText, String> {
+    validate_hunks(hunks)?;
     let crlf = original.contains("\r\n");
     let normalized = original.replace("\r\n", "\n");
     let ends_with_newline = normalized.ends_with('\n');
@@ -351,6 +352,56 @@ pub fn apply_hunks(
         added,
         removed,
     })
+}
+
+/// Reject hunks that cannot be applied in order: out-of-order hunks and
+/// overlapping old ranges corrupt a file even when each context happens to
+/// match. Duplicate hunks are rejected because they usually mean the model
+/// pasted the same change twice.
+fn validate_hunks(hunks: &[Hunk]) -> Result<(), String> {
+    for (index, hunk) in hunks.iter().enumerate() {
+        if hunks[..index]
+            .iter()
+            .any(|earlier| same_hunk(earlier, hunk))
+        {
+            return Err(format!(
+                "hunk {} duplicates an earlier hunk; remove the duplicate",
+                index + 1
+            ));
+        }
+        let Some(previous) = index.checked_sub(1).and_then(|i| hunks.get(i)) else {
+            continue;
+        };
+        if hunk.old_start < previous.old_start {
+            return Err(format!(
+                "hunk {} starts at line {} before hunk {} at line {}; hunks must be in file order",
+                index + 1,
+                hunk.old_start,
+                index,
+                previous.old_start
+            ));
+        }
+        let previous_end = previous.old_start.saturating_add(previous.old_len);
+        if previous.old_len > 0 && hunk.old_start < previous_end {
+            return Err(format!(
+                "hunk {} (line {}) overlaps hunk {} (lines {}-{}); split or reorder the patch",
+                index + 1,
+                hunk.old_start,
+                index,
+                previous.old_start,
+                previous_end.saturating_sub(1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn same_hunk(a: &Hunk, b: &Hunk) -> bool {
+    a.old_start == b.old_start
+        && a.old_len == b.old_len
+        && a.new_start == b.new_start
+        && a.new_len == b.new_len
+        && a.lines == b.lines
 }
 
 fn header_label(hunk: &Hunk) -> String {
@@ -582,6 +633,30 @@ mod tests {
         let files = parse(patch).unwrap();
         let applied = apply_hunks("a\r\n", &files[0].hunks, false).unwrap();
         assert_eq!(applied.text, "b\r\n");
+    }
+
+    #[test]
+    fn rejects_out_of_order_hunks() {
+        let patch = "--- a/f\n+++ b/f\n@@ -3,1 +3,1 @@\n-c\n+C\n@@ -1,1 +1,1 @@\n-a\n+A\n";
+        let files = parse(patch).unwrap();
+        let err = apply_hunks("a\nb\nc\n", &files[0].hunks, false).unwrap_err();
+        assert!(err.contains("file order"), "{err}");
+    }
+
+    #[test]
+    fn rejects_overlapping_hunks() {
+        let patch = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n@@ -2,2 +2,2 @@\n b\n-c\n+C\n";
+        let files = parse(patch).unwrap();
+        let err = apply_hunks("a\nb\nc\n", &files[0].hunks, false).unwrap_err();
+        assert!(err.contains("overlaps"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_hunks() {
+        let patch = "--- a/f\n+++ b/f\n@@ -1,1 +1,1 @@\n-a\n+A\n@@ -1,1 +1,1 @@\n-a\n+A\n";
+        let files = parse(patch).unwrap();
+        let err = apply_hunks("a\n", &files[0].hunks, false).unwrap_err();
+        assert!(err.contains("duplicates"), "{err}");
     }
 
     #[test]

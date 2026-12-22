@@ -53,8 +53,8 @@ harmus [command] [flags] [args]
 Verification is reported separately from model claims. A turn that changed
 files but failed its checks reports `verified: false`; a turn with no changes
 reports `verified: null`. The final result also includes a `report` object
-with the goal, changed files, commands, verification, plan, and remaining
-issues. `harmus ask` exits 1 when that report is unsuccessful.
+with the goal, changed files, commands, failed tool calls, verification, plan,
+and remaining issues. `harmus ask` exits 1 when that report is unsuccessful.
 
 ## Review
 
@@ -86,6 +86,24 @@ harmus checkpoint restore --force         # only after inspecting conflicts
 Restoration never runs destructive Git commands and never touches a file
 Harmus did not record. User changes are left untouched when they conflict.
 Checkpoints can be disabled with `"checkpoints": false`.
+
+## Doctor
+
+```
+harmus doctor
+harmus doctor --network
+```
+
+`doctor` checks Bun and both Rust binaries (including their versions), whether
+stdin and stdout are TTYs, `TERM`, workspace and agent-directory writability,
+the resolved model and provider key presence, detected verification commands,
+Git status, context files, tools, plugins, and an offline mock agent and
+planning run. It never prints secret values. `--network` sends one short
+request to the active model and reports latency or the provider's error.
+
+The exit code is 1 when a required check fails. A missing TUI or a non-TTY
+shell is a warning, because `ask`, `verify`, `review`, and `doctor` work
+without a terminal.
 
 ## Models
 
@@ -173,7 +191,8 @@ testing the engine without the TS layer.
 ## harmus-tui (the OpenTUI interface, standalone)
 
 ```
-harmus-tui [--model provider/model] [--cwd dir] [initial prompt]
+harmus-tui [--model provider/model] [--cwd dir] [--resume id | --continue] [initial prompt]
+harmus-tui version
 ```
 
 Inside the TUI:
@@ -215,6 +234,31 @@ Resizing the terminal reflows the layout and re-renders the transcript.
 Terminal raw mode and the cursor are restored after a normal exit, a
 cancellation, and errors.
 | `/quit` | leave |
+
+## Terminal troubleshooting
+
+The TUI needs an interactive terminal on both stdin and stdout. Harmus checks
+this before initializing OpenTUI and exits with code 2 plus an explanation
+when it is not available.
+
+- `stdin and stdout must both be an interactive terminal (TTY)`: input or
+  output is a pipe, a supervisor started the process without a PTY, or an SSH
+  session did not allocate one. Use `ssh -t`, run from a normal shell, or use
+  `harmus ask`.
+- `terminal session failed ... output transport failed (EIO, errno 5)`:
+  the terminal or SSH connection closed while the TUI was running. The
+  session is saved; reconnect and run `harmus tui --continue`. The PTY
+  disappeared; this is not a rendering bug.
+- `ENOTTY (errno 25)`: stdin or stdout is a pipe, or a PTY whose master has
+  closed. Allocate a PTY and retry.
+- Garbled output after an abnormal kill: run `stty sane` and `reset`. Harmus
+  restores raw mode and the cursor after a normal exit, a cancellation, and
+  errors.
+- `TERM=dumb`: set `TERM=xterm-256color` (or the value your terminal reports).
+- `harmus doctor` reports the terminal size and whether both streams are TTYs.
+
+Compatibility is tested with an allocated PTY. A headless container without
+`/dev/ptmx` cannot run the full-screen TUI; `harmus ask` remains available.
 
 ## Environment variables (full list)
 

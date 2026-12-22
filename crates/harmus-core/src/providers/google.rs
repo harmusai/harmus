@@ -51,6 +51,20 @@ fn block_to_gemini(block: &ContentBlock) -> Value {
     }
 }
 
+/// Gemini accepts a subset of JSON Schema. Keep the structure (including
+/// `required`) and drop keys its function-declaration parser rejects.
+fn gemini_parameters(schema: &Value) -> Value {
+    let mut params = schema.clone();
+    if let Some(object) = params.as_object_mut() {
+        for key in ["$schema", "$id", "additionalProperties", "title", "default"] {
+            object.remove(key);
+        }
+        object.entry("type").or_insert_with(|| json!("object"));
+        object.entry("properties").or_insert_with(|| json!({}));
+    }
+    params
+}
+
 impl Provider for GoogleProvider {
     fn id(&self) -> &str {
         "google"
@@ -61,11 +75,11 @@ impl Provider for GoogleProvider {
 
     fn list_models(&self) -> Result<Vec<ModelInfo>, String> {
         let key = self.key()?;
-        let url = format!(
-            "{}/v1beta/models?key={key}",
-            self.base_url.trim_end_matches('/')
-        );
-        let resp = http_with_timeout(Duration::from_secs(8)).get(&url).call();
+        let url = format!("{}/v1beta/models", self.base_url.trim_end_matches('/'));
+        let resp = http_with_timeout(Duration::from_secs(8))
+            .get(&url)
+            .set("x-goog-api-key", &key)
+            .call();
         match resp {
             Ok(resp) => {
                 let body: Value = resp.into_json().map_err(|e| e.to_string())?;
@@ -114,10 +128,9 @@ impl Provider for GoogleProvider {
     ) -> Result<AssistantTurn, String> {
         let key = self.key()?;
         let url = format!(
-            "{}/v1beta/models/{}:streamGenerateContent?alt=sse&key={}",
+            "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
             self.base_url.trim_end_matches('/'),
-            self.model,
-            key
+            self.model
         );
 
         // Gemini has no tool-call ids; we synthesize one per call and echo the
@@ -151,10 +164,7 @@ impl Provider for GoogleProvider {
                     json!({
                         "name": t.name,
                         "description": t.description,
-                        "parameters": {
-                            "type": "object",
-                            "properties": t.input_schema.get("properties").cloned().unwrap_or(json!({})),
-                        }
+                        "parameters": gemini_parameters(&t.input_schema),
                     })
                 })
                 .collect()
@@ -176,6 +186,7 @@ impl Provider for GoogleProvider {
             agent
                 .post(&url)
                 .set("content-type", "application/json")
+                .set("x-goog-api-key", &key)
                 .send_json(body.clone())
                 .map_err(Box::new)
         })?;
@@ -268,9 +279,36 @@ impl Provider for GoogleProvider {
         if interrupted {
             return Err(super::interrupted_stream("google"));
         }
-        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+        if !finished
+            && turn.text.is_empty()
+            && turn.tool_calls.is_empty()
+            && turn.usage.input_tokens == 0
+        {
             return Err(super::incomplete_stream("google"));
         }
         Ok(turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_schemas_keep_required_and_drop_unsupported_keys() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "file" }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        });
+        let params = gemini_parameters(&schema);
+        assert_eq!(params["required"], json!(["path"]));
+        assert_eq!(params["properties"]["path"]["type"], "string");
+        assert!(params.get("$schema").is_none());
+        assert!(params.get("additionalProperties").is_none());
     }
 }

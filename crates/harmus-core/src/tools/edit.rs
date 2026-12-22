@@ -92,8 +92,11 @@ impl Tool for EditTool {
         } else {
             text.replacen(needle, replacement, 1)
         };
-        if let Err(e) = crate::util::write_atomic(&path, new_text.as_bytes()) {
-            return ToolResult::err(format!("edit: failed to write {}: {e}", path.display()));
+        if let Err(e) = validate_new_content(Some(&text), &new_text) {
+            return ToolResult::err(format!("edit: {e}"));
+        }
+        if let Err(e) = write_text_verified(&path, &new_text) {
+            return ToolResult::err(format!("edit: {e}"));
         }
         let replaced = if replace_all { occurrences } else { 1 };
         ctx.record_change(&path, "modified", "edit", Some(&text), Some(&new_text));

@@ -28,6 +28,7 @@ use opentui::prelude::*;
 use opentui::split::{Scrollback, SnapshotOptions, SplitFooter};
 use render::{status_line, History, StatusInfo, StyleKey, StyledLine};
 use std::cell::{Cell, RefCell};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
@@ -291,35 +292,68 @@ struct AppState {
     theme: Theme,
 }
 
+/// Human-readable diagnosis for terminal failures we have seen in practice.
+/// The native session reports EIO (5) when its PTY or controlling terminal is
+/// gone, ENOTTY (25) when a stream is not a terminal, and `OutputFailed` when
+/// the terminal disappears while the UI is running.
+fn terminal_failure_hint(error: &opentui::Error) -> Option<&'static str> {
+    match error {
+        opentui::Error::Io(io) => match io.raw_os_error() {
+            Some(5) => Some(
+                "the terminal reported EIO (os error 5). The terminal was closed, or the process that owned it exited while the TUI was starting. Start harmus-tui from an interactive shell; over SSH, allocate a PTY with `ssh -t`.",
+            ),
+            Some(25) => Some(
+                "stdin and stdout must both be an interactive terminal (TTY). Run `harmus tui` directly from a terminal, not through a pipe or a daemon.",
+            ),
+            _ => None,
+        },
+        opentui::Error::Native { operation, .. } if operation.contains("drain_stdout") => Some(
+            "the terminal closed while Harmus was running, so output could not be written. The session is saved; resume it with `harmus tui --continue`.",
+        ),
+        _ => None,
+    }
+}
+
 fn stage<T>(name: &str, result: opentui::Result<T>) -> opentui::Result<T> {
     result.map_err(|error| {
         use std::io::Write;
         // stderr may be the hung-up terminal, so report without eprintln!'s panic.
         let _ = writeln!(std::io::stderr(), "harmus-tui: {name}: {error}");
-        if let opentui::Error::Io(io) = &error {
-            if cfg!(unix) {
-                match io.raw_os_error() {
-                    Some(5) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "harmus-tui: the terminal reported EIO. It was probably closed, or its parent process exited while the TUI was starting."
-                        );
-                    }
-                    Some(25) => {
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "harmus-tui: stdin and stdout must both be a terminal. Run harmus-tui from an interactive terminal."
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
         error
     })
 }
 
-fn main() -> opentui::Result<()> {
+/// Reject environments where a full-screen TUI cannot work before the native
+/// terminal session is created. This produces an actionable message instead of
+/// an ENOTTY/EIO failure from deep inside the renderer.
+fn check_terminal() -> Result<(), String> {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(
+            "stdin and stdout must both be an interactive terminal (TTY). Run `harmus tui` from an interactive shell, not through a pipe; over SSH, allocate a PTY with `ssh -t`."
+                .into(),
+        );
+    }
+    if std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+        return Err(
+            "TERM=dumb cannot address the screen. Set TERM=xterm-256color (or another full-screen terminal type) and retry."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = run() {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "harmus-tui: {error}");
+        if let Some(hint) = terminal_failure_hint(&error) {
+            let _ = writeln!(std::io::stderr(), "harmus-tui: {hint}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> opentui::Result<()> {
     let mut args = std::env::args().skip(1);
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
@@ -338,8 +372,16 @@ fn main() -> opentui::Result<()> {
                 );
                 return Ok(());
             }
+            "version" | "--version" | "-V" => {
+                println!("harmus-tui {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             _ => initial = Some(arg),
         }
+    }
+    if let Err(message) = check_terminal() {
+        eprintln!("harmus-tui: {message}");
+        std::process::exit(2);
     }
     let cwd = cwd
         .map(PathBuf::from)
@@ -757,7 +799,7 @@ fn main() -> opentui::Result<()> {
         start_turn(&app, &state, text);
     }
 
-    let result = stage("terminal session failed", app.run());
+    let result = app.run();
     if result.is_ok() {
         // Leave the shell prompt below the transcript, as OpenTUI's split mode expects.
         println!();
@@ -2608,6 +2650,33 @@ mod tests {
         assert_eq!(ui.take_queued().as_deref(), Some("next"));
         assert!(ui.queued.try_borrow().is_ok());
         assert_eq!(ui.take_queued(), None);
+    }
+
+    #[test]
+    fn clearing_a_running_turn_discards_late_events() {
+        let ui = seeded_ui();
+        ui.running.set(true);
+        assert!(ui.begin_clear());
+        assert!(!ui.accepts_events());
+        ui.finish_discard();
+        assert!(!ui.running.get());
+        assert!(ui.accepts_events());
+        assert!(ui.activity.borrow().is_none());
+    }
+
+    #[test]
+    fn terminal_failures_have_actionable_hints() {
+        let eio = opentui::Error::Io(std::io::Error::from_raw_os_error(5));
+        let hint = terminal_failure_hint(&eio).expect("EIO has a hint");
+        assert!(hint.contains("EIO"));
+        assert!(hint.contains("ssh -t"));
+
+        let not_a_tty = opentui::Error::Io(std::io::Error::from_raw_os_error(25));
+        let hint = terminal_failure_hint(&not_a_tty).expect("ENOTTY has a hint");
+        assert!(hint.contains("TTY"));
+
+        let other = opentui::Error::Io(std::io::Error::from_raw_os_error(2));
+        assert!(terminal_failure_hint(&other).is_none());
     }
 
     #[test]

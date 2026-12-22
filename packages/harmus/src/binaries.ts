@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { spawnSync } from "node:child_process";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.5.0";
 export const PRODUCT = "Harmus";
 export const VENDOR = "Harmus";
 

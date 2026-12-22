@@ -64,6 +64,14 @@ impl ToolCtx {
         let Some(session) = &self.session else {
             return Ok(());
         };
+        // The file changed after the session read or wrote it: the model's
+        // view is stale, so writing would silently discard the user's edit.
+        if let Some(reason) = session.stale_since_read(path) {
+            return Err(format!(
+                "refusing to overwrite `{}`: {reason}. Read it again before editing, or pass force: true if you intend to replace those changes.",
+                path.display()
+            ));
+        }
         if session.was_read(path) || session.was_changed(path) {
             return Ok(());
         }
@@ -153,6 +161,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "git",
     "diagnostics",
     "find_symbol",
+    "project",
     "test",
     "verify",
     "update_plan",
@@ -172,6 +181,7 @@ pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
         Box::new(git::GitTool),
         Box::new(diagnostics::DiagnosticsTool),
         Box::new(find_symbol::FindSymbolTool),
+        Box::new(project::ProjectTool),
         Box::new(test::TestTool),
         Box::new(verify::VerifyTool),
         Box::new(update_plan::UpdatePlanTool),
@@ -181,6 +191,34 @@ pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
 /// Whether a tool name is built in.
 pub fn is_builtin(name: &str) -> bool {
     BUILTIN_NAMES.contains(&name)
+}
+
+/// Validate text a tool is about to write. Catches the two failure modes
+/// that are cheap to detect and expensive to miss: binary content, and merge
+/// conflict markers introduced by a bad edit.
+pub fn validate_new_content(original: Option<&str>, new: &str) -> Result<(), String> {
+    if new.contains('\0') {
+        return Err("refusing to write binary content (the text contains a NUL byte)".into());
+    }
+    let had_markers = original
+        .map(|text| text.contains("<<<<<<< ") || text.contains(">>>>>>> "))
+        .unwrap_or(false);
+    let has_markers = new.contains("<<<<<<< ") || new.contains(">>>>>>> ");
+    if has_markers && !had_markers {
+        return Err(
+            "refusing to write merge conflict markers (`<<<<<<<` / `>>>>>>>`); resolve the conflict first"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Write text atomically and read it back to confirm the write landed.
+pub fn write_text_verified(path: &Path, content: &str) -> Result<(), String> {
+    crate::util::write_atomic(path, content.as_bytes())
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    crate::util::verify_written(path, content.as_bytes())
+        .map_err(|e| format!("write verification failed for {}: {e}", path.display()))
 }
 
 /// `~` expansion for tool inputs.
@@ -276,6 +314,60 @@ mod tests {
 
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn refuses_to_overwrite_a_file_changed_after_it_was_read() {
+        let root =
+            std::env::temp_dir().join(format!("harmus-stale-guard-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("user.txt");
+        std::fs::write(&path, "one").unwrap();
+        let session = Arc::new(Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        ));
+        let ctx = ToolCtx::new(root.clone(), root.clone()).with_session(session.clone());
+
+        session.mark_read(&path);
+        assert!(ctx.ensure_write_allowed(&path, false).is_ok());
+
+        std::fs::write(&path, "the user edited this").unwrap();
+        let error = ctx.ensure_write_allowed(&path, false).unwrap_err();
+        assert!(error.contains("changed on disk"), "{error}");
+        assert!(ctx.ensure_write_allowed(&path, true).is_ok());
+
+        session.mark_read(&path);
+        assert!(ctx.ensure_write_allowed(&path, false).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn own_writes_refresh_the_observed_hash() {
+        let root =
+            std::env::temp_dir().join(format!("harmus-own-write-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("file.txt");
+        std::fs::write(&path, "one").unwrap();
+        let session = Arc::new(Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        ));
+        let ctx = ToolCtx::new(root.clone(), root.clone()).with_session(session.clone());
+
+        session.mark_read(&path);
+        std::fs::write(&path, "two").unwrap();
+        session.record_change(&path, "modified", "edit", Some("one"), Some("two"));
+        assert!(ctx.ensure_write_allowed(&path, false).is_ok());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
 
 pub mod apply_patch;
@@ -287,6 +379,7 @@ pub mod git;
 pub mod glob;
 pub mod grep;
 pub mod ls;
+pub mod project;
 pub mod read;
 pub mod test;
 pub mod update_plan;

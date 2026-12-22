@@ -275,7 +275,11 @@ impl Provider for AnthropicProvider {
         if interrupted {
             return Err(super::interrupted_stream("anthropic"));
         }
-        if turn.text.is_empty() && turn.tool_calls.is_empty() && turn.usage.input_tokens == 0 {
+        if !finished
+            && turn.text.is_empty()
+            && turn.tool_calls.is_empty()
+            && turn.usage.input_tokens == 0
+        {
             return Err(super::incomplete_stream("anthropic"));
         }
         emit(StreamEvent::Usage(Usage {

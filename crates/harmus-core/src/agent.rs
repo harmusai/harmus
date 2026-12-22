@@ -9,10 +9,10 @@ use crate::report::{CommandRecord, FinalReport};
 use crate::security::ApprovalRequest;
 use crate::session::{FileChange, Session};
 use crate::tools::{builtin_tools, Tool, ToolCtx, ToolResult};
-use crate::types::{AssistantTurn, ContentBlock, Message, ToolCall, ToolSpec, Usage};
+use crate::types::{AssistantTurn, ContentBlock, Message, Role, ToolCall, ToolSpec, Usage};
 use crate::verify::VerificationReport;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,6 +128,11 @@ fn truncate_for_event(s: &str) -> String {
     crate::util::truncate_str(s, 4000)
 }
 
+/// How many times an empty model response or an unfinished plan may be
+/// retried before the turn is reported as incomplete.
+const MAX_EMPTY_RESPONSES: u32 = 2;
+const MAX_PLAN_NUDGES: u32 = 2;
+
 type EventSink = Box<dyn FnMut(AgentEvent) + Send>;
 type ExternalToolFn = Box<dyn Fn(&ToolCall) -> ToolResult + Send>;
 type ApprovalFn = Box<dyn Fn(&ApprovalRequest) -> bool + Send>;
@@ -158,6 +163,8 @@ pub struct TurnOutcome {
     pub text: String,
     pub turns: u32,
     pub tool_calls: u32,
+    /// Tool calls that returned an error, even when the turn recovered.
+    pub failed_tool_calls: u32,
     pub usage: Usage,
     /// `Some(true)` when verification passed, `Some(false)` when it failed,
     /// `None` when it did not run or no checks apply.
@@ -225,7 +232,7 @@ pub fn run_planning_turn(
     if session.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
-    let mut messages = session.messages();
+    let mut messages = normalize_history(&session.messages());
     messages.push(Message::user_text(planning_prompt(goal)));
     let system = format!("{}\n\n{}", session.system_prompt, planning_system());
     let request = ChatRequest {
@@ -320,6 +327,9 @@ fn run_loop(
     let mut call_counts: HashMap<String, u32> = HashMap::new();
     let mut error_counts: HashMap<String, u32> = HashMap::new();
     let mut verification_rounds: u32 = 0;
+    let mut empty_responses: u32 = 0;
+    let mut plan_nudges: u32 = 0;
+    let mut review_nudges: u32 = 0;
     let mut recent_calls: Vec<String> = Vec::new();
     let mut commands: Vec<CommandRecord> = Vec::new();
     let mut delegations: u32 = 0;
@@ -376,7 +386,7 @@ fn run_loop(
         // Snapshot the history before the request: holding the messages lock
         // across the provider call blocks every reader for the whole stream,
         // which freezes a UI that reports token usage.
-        let history = session.messages();
+        let history = normalize_history(&session.messages());
         let reply: AssistantTurn = {
             let req = ChatRequest {
                 messages: &history,
@@ -425,6 +435,26 @@ fn run_loop(
         outcome.turns += 1;
 
         if reply.tool_calls.is_empty() {
+            // A turn that claims to be done with no text and no tool call is
+            // not a completion. Ask once or twice, then fail honestly.
+            if reply.text.trim().is_empty() {
+                if empty_responses < MAX_EMPTY_RESPONSES {
+                    empty_responses += 1;
+                    session.push_message(Message::user_text(
+                        "[harmus] Your previous response was empty. Continue the task: either take the next concrete step with a tool, or explain the result. Do not stop silently.",
+                    ));
+                    (hooks.emit)(AgentEvent::Notice {
+                        text: "empty model response — asking it to continue".into(),
+                    });
+                    (hooks.emit)(AgentEvent::TurnEnd { turn });
+                    continue;
+                }
+                return Err(
+                    "the model returned an empty response twice; check the provider, model, and max_output_tokens"
+                        .into(),
+                );
+            }
+
             // Self-verification before reporting completion.
             let should_verify = config.verify.auto && verification_rounds < 2;
             if should_verify {
@@ -448,6 +478,58 @@ fn run_loop(
                     }
                 }
             }
+
+            // Review the actual diff once before finishing. Only high-severity
+            // deterministic findings interrupt; lower ones are advisory.
+            if review_nudges == 0 {
+                let findings = high_severity_findings(session);
+                if !findings.is_empty() {
+                    review_nudges += 1;
+                    let detail = findings
+                        .iter()
+                        .take(8)
+                        .map(|finding| format!("- {}: {}", finding.location(), finding.description))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    session.push_message(Message::user_text(format!(
+                        "[harmus] Self-review of the current diff found {} high-severity issue(s):\n{detail}\nFix them before finishing.",
+                        findings.len()
+                    )));
+                    (hooks.emit)(AgentEvent::Notice {
+                        text: "self-review found high-severity issues in the diff".into(),
+                    });
+                    (hooks.emit)(AgentEvent::TurnEnd { turn });
+                    continue;
+                }
+            }
+
+            // A plan with unfinished work means the task is not done. Nudge a
+            // bounded number of times; if the model still stops, the final
+            // report lists the unfinished steps instead of claiming success.
+            if let Some(plan) = session.plan() {
+                if !plan.steps.is_empty()
+                    && !plan.is_complete()
+                    && !plan.has_failures()
+                    && plan_nudges < MAX_PLAN_NUDGES
+                {
+                    plan_nudges += 1;
+                    let (done, _, _, pending) = plan.counts();
+                    let next = plan
+                        .next_step()
+                        .map(|index| format!("{}. {}", index + 1, plan.steps[index].title))
+                        .unwrap_or_else(|| "review the remaining steps".into());
+                    session.push_message(Message::user_text(format!(
+                        "[harmus] The plan is not finished: {done} of {} steps complete, {pending} pending. Continue with the next step ({next}). If the task is actually complete, call update_plan so every step is `completed`; mark abandoned steps `failed` with a note.",
+                        plan.steps.len()
+                    )));
+                    (hooks.emit)(AgentEvent::Notice {
+                        text: "plan has unfinished steps — asking the model to continue".into(),
+                    });
+                    (hooks.emit)(AgentEvent::TurnEnd { turn });
+                    continue;
+                }
+            }
+
             (hooks.emit)(AgentEvent::TurnEnd { turn });
             finish_outcome(&mut outcome, session, goal, commands, changes_at_start);
             if let Some(guard) = task_guard.take() {
@@ -457,6 +539,7 @@ fn run_loop(
         }
 
         let mut results: Vec<ContentBlock> = Vec::new();
+        let mut batch_failed: u32 = 0;
         for (index, call) in reply.tool_calls.iter().enumerate() {
             if session.cancel.load(Ordering::Relaxed) {
                 for remaining in &reply.tool_calls[index..] {
@@ -601,6 +684,8 @@ fn run_loop(
 
             let mut model_output = result.output.clone();
             if result.error {
+                batch_failed += 1;
+                outcome.failed_tool_calls += 1;
                 if let Some(classified) = failure::classify_tool(&call.name, &result.output, true) {
                     model_output.push_str(&classified.guidance());
                 }
@@ -638,6 +723,16 @@ fn run_loop(
                 content: crate::util::truncate_str(&model_output, 100 * 1024),
                 is_error: Some(result.error),
             });
+        }
+
+        if batch_failed > 0 {
+            let total = reply.tool_calls.len() as u32;
+            let text = if batch_failed == total {
+                format!("all {total} tool call(s) in this step failed; the model is being asked to recover")
+            } else {
+                format!("{batch_failed} of {total} tool call(s) failed; continuing with recovery guidance")
+            };
+            (hooks.emit)(AgentEvent::Notice { text });
         }
 
         session.push_message(Message::user_blocks(results));
@@ -868,6 +963,86 @@ fn execute_call(
     tool.execute(&call.input, ctx)
 }
 
+/// Put a history into the shape every provider accepts: no empty messages,
+/// no consecutive same-role messages, a leading user message, and one tool
+/// result for every tool call. Anthropic rejects a history that violates the
+/// last two rules; OpenAI-shaped endpoints and Gemini are less strict but
+/// behave better with a canonical shape. The persisted transcript is left
+/// untouched.
+pub fn normalize_history(messages: &[Message]) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::new();
+    for message in messages {
+        let mut message = message.clone();
+        message.content.retain(
+            |block| !matches!(block, ContentBlock::Text { text } if text.trim().is_empty()),
+        );
+        if message.content.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(previous) if previous.role == message.role => {
+                previous.content.extend(message.content);
+            }
+            _ => out.push(message),
+        }
+    }
+    if out.first().map(|m| m.role) == Some(Role::Assistant) {
+        out.insert(0, Message::user_text("[continuing an earlier session]"));
+    }
+
+    let mut index = 0;
+    while index < out.len() {
+        if out[index].role != Role::Assistant {
+            index += 1;
+            continue;
+        }
+        let pending: Vec<(String, String)> = out[index]
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, name, .. } => Some((id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        if pending.is_empty() {
+            index += 1;
+            continue;
+        }
+        let next_is_user = out.get(index + 1).map(|m| m.role) == Some(Role::User);
+        let answered: HashSet<String> = if next_is_user {
+            out[index + 1]
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.clone()),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let missing: Vec<ContentBlock> = pending
+            .iter()
+            .filter(|(id, _)| !answered.contains(id))
+            .map(|(id, name)| ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                name: name.clone(),
+                content: "tool result missing (the previous run was interrupted)".into(),
+                is_error: Some(true),
+            })
+            .collect();
+        if !missing.is_empty() {
+            if next_is_user {
+                out[index + 1].content.splice(0..0, missing);
+            } else {
+                out.insert(index + 1, Message::user_blocks(missing));
+            }
+        }
+        index += 2;
+    }
+    out
+}
+
 /// The system prompt for a request: the session prompt plus the persistent
 /// task summary and the current plan.
 fn effective_system(session: &Session) -> String {
@@ -892,22 +1067,41 @@ fn effective_system(session: &Session) -> String {
     system
 }
 
-/// Run verification when the turn changed files and the last verification
-/// is older than the last change. Returns the report when a run happened.
+/// Deterministic high-severity review findings over the workspace diff.
+fn high_severity_findings(session: &Session) -> Vec<crate::review::Finding> {
+    let paths: Vec<String> = session
+        .changes()
+        .iter()
+        .filter_map(|change| {
+            std::path::Path::new(&change.path)
+                .strip_prefix(&session.root)
+                .ok()
+                .map(|path| path.to_string_lossy().to_string())
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let Ok(input) = crate::review::collect_input(&session.root, false, &paths) else {
+        return Vec::new();
+    };
+    crate::review::static_findings_at(Some(&session.root), &input)
+        .into_iter()
+        .filter(|finding| finding.severity == crate::review::Severity::High)
+        .collect()
+}
+
+/// Run verification when the session has changes the last verification does
+/// not cover. Returns the report when a run happened.
 fn verify_if_needed(
     session: &Session,
     config: &Config,
-    changes_at_start: usize,
+    _changes_at_start: usize,
 ) -> Option<VerificationReport> {
-    let changes = session.changes();
-    if changes.len() <= changes_at_start {
+    if session.changes().is_empty() || session.verification_is_current() {
         return None;
-    }
-    let last_change = changes.last().map(|c| c.at.clone()).unwrap_or_default();
-    if let Some(report) = session.verification() {
-        if report.at >= last_change {
-            return None;
-        }
     }
     let profile = crate::verify::detect(&session.root, &config.verify);
     if profile.verify_commands.is_empty() && profile.test_commands.is_empty() {
@@ -950,6 +1144,7 @@ fn finish_outcome(
         goal,
         outcome.turns,
         outcome.tool_calls,
+        outcome.failed_tool_calls,
         &outcome.changes,
         commands,
         outcome.verification.clone(),
@@ -961,6 +1156,17 @@ fn finish_outcome(
         report
             .remaining
             .push(format!("checkpoint unavailable: {error}"));
+    }
+    let findings = high_severity_findings(session);
+    if !findings.is_empty() {
+        for finding in &findings {
+            report.remaining.push(format!(
+                "self-review: {} — {}",
+                finding.location(),
+                finding.description
+            ));
+        }
+        report.success = false;
     }
     outcome.report = Some(report);
 }
@@ -1152,6 +1358,183 @@ mod tests {
             .unwrap();
         assert!(result.contains("[failure: missing_file]"), "{result}");
         assert!(result.contains("Recovery:"), "{result}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn normalize_history_merges_roles_and_fills_missing_tool_results() {
+        let messages = vec![
+            Message::assistant(vec![ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "read".into(),
+                input: json!({ "path": "a.txt" }),
+            }]),
+            Message::user_text("what next?"),
+            Message::user_text(""),
+        ];
+        let fixed = normalize_history(&messages);
+        assert_eq!(fixed[0].role, Role::User);
+        assert_eq!(fixed.len(), 3, "{fixed:?}");
+        assert_eq!(fixed[1].role, Role::Assistant);
+        assert!(fixed[2].content.iter().any(|block| matches!(
+            block,
+            ContentBlock::ToolResult { tool_use_id, is_error: Some(true), .. } if tool_use_id == "call-1"
+        )));
+        assert!(fixed[2]
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text } if text == "what next?")));
+    }
+
+    #[test]
+    fn empty_responses_are_retried_then_reported() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![text_turn(""), text_turn(""), text_turn("")]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let err = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "do work",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap_err();
+        assert!(err.contains("empty response"), "{err}");
+        let nudges = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("response was empty")))
+            .count();
+        assert_eq!(nudges, MAX_EMPTY_RESPONSES as usize);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_empty_response_can_be_recovered() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![text_turn(""), text_turn("finished")]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "do work",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert!(outcome.text.contains("finished"));
+        assert_eq!(outcome.turns, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_unfinished_plan_blocks_a_success_claim() {
+        let (dir, session) = session();
+        session.set_plan(Plan::new(
+            "goal",
+            vec![crate::plan::PlanStep {
+                title: "write the code".into(),
+                status: crate::plan::StepStatus::Pending,
+                note: String::new(),
+            }],
+        ));
+        let provider = ScriptedProvider::new(vec![text_turn("done"), text_turn("done")]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "do work",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        let report = outcome.report.unwrap();
+        assert!(!report.success, "{}", report.render());
+        assert!(report.render().contains("plan has 1 unfinished step(s)"));
+        assert!(session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(|block| matches!(block, ContentBlock::Text { text } if text.contains("plan is not finished"))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_recovered_tool_failure_is_reported_as_partial() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            tool_turn("read", json!({"path": "missing.txt"})),
+            text_turn("recovered"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "read a missing file",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert_eq!(outcome.failed_tool_calls, 1);
+        let report = outcome.report.unwrap();
+        assert!(report.partial);
+        assert!(report.render().contains("recovered tool failures"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn self_review_blocks_completion_on_a_high_severity_finding() {
+        let (dir, session) = session();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let provider = ScriptedProvider::new(vec![
+            tool_turn(
+                "write",
+                json!({
+                    "path": "secret.rs",
+                    "content": "const KEY: &str = \"sk-abcdefghijklmnopqrstuvwxyz\";\n",
+                }),
+            ),
+            text_turn("done"),
+            text_turn("done"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "add a key",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert!(session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .any(
+                |block| matches!(block, ContentBlock::Text { text } if text.contains("Self-review"))
+            ));
+        let report = outcome.report.unwrap();
+        assert!(!report.success, "{}", report.render());
+        assert!(report
+            .remaining
+            .iter()
+            .any(|issue| issue.contains("self-review")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

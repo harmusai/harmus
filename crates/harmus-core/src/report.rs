@@ -50,6 +50,13 @@ pub struct FinalReport {
     pub goal: String,
     pub turns: u32,
     pub tool_calls: u32,
+    /// Tool calls that failed during the turn, including ones the agent
+    /// recovered from.
+    #[serde(default)]
+    pub failed_tool_calls: u32,
+    /// True when the task finished but some tool calls failed along the way.
+    #[serde(default)]
+    pub partial: bool,
     pub files: Vec<FileReport>,
     pub commands: Vec<CommandRecord>,
     pub verification: Option<VerificationReport>,
@@ -69,6 +76,7 @@ impl FinalReport {
         goal: &str,
         turns: u32,
         tool_calls: u32,
+        failed_tool_calls: u32,
         changes: &[FileChange],
         commands: Vec<CommandRecord>,
         verification: Option<VerificationReport>,
@@ -135,11 +143,14 @@ impl FinalReport {
             .unwrap_or(true);
         let plan_ok = plan.as_ref().map(|p| p.is_complete()).unwrap_or(true);
         let success = verification_ok && plan_ok;
+        let partial = success && failed_tool_calls > 0;
 
         FinalReport {
             goal: goal.to_string(),
             turns,
             tool_calls,
+            failed_tool_calls,
+            partial,
             files,
             commands,
             verification,
@@ -163,6 +174,17 @@ impl FinalReport {
             self.usage.input_tokens,
             self.usage.output_tokens
         ));
+        if self.failed_tool_calls > 0 {
+            out.push_str(&format!(
+                "Tool failures: {}{}\n",
+                crate::util::plural(self.failed_tool_calls as usize, "call"),
+                if self.partial {
+                    " (recovered; the task still completed)"
+                } else {
+                    ""
+                }
+            ));
+        }
 
         if self.files.is_empty() {
             out.push_str("Files: none modified\n");
@@ -243,6 +265,8 @@ impl FinalReport {
 
         if !self.success {
             out.push_str("Result: incomplete — see remaining issues above.\n");
+        } else if self.partial {
+            out.push_str("Result: completed with recovered tool failures.\n");
         } else if self.files.is_empty() {
             out.push_str("Result: completed; no files changed.\n");
         } else if self
@@ -306,6 +330,7 @@ mod tests {
             "do work",
             2,
             3,
+            0,
             &[change("src/a.rs", "modified")],
             vec![CommandRecord {
                 command: "cargo test".into(),
@@ -346,6 +371,7 @@ mod tests {
             "do work",
             1,
             0,
+            0,
             &[],
             vec![],
             None,
@@ -362,6 +388,7 @@ mod tests {
         let report = FinalReport::build(
             "explain",
             1,
+            0,
             0,
             &[],
             vec![],
@@ -381,6 +408,7 @@ mod tests {
             "change",
             1,
             1,
+            0,
             &[change("a.rs", "created")],
             vec![],
             Some(VerificationReport::not_run()),

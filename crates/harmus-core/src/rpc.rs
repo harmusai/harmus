@@ -680,6 +680,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     "text": outcome.text,
                     "turns": outcome.turns,
                     "toolCalls": outcome.tool_calls,
+                    "failedToolCalls": outcome.failed_tool_calls,
                     "usage": outcome.usage,
                     "verified": outcome.verified,
                     "verification": outcome.verification,

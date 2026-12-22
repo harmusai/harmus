@@ -180,6 +180,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
 }
 
+/// Read a file back and confirm it matches the bytes that were just written.
+/// A short read, a stale cache, or a filesystem fault then surfaces as an
+/// error instead of a silently truncated file.
+pub fn verify_written(path: &Path, expected: &[u8]) -> std::io::Result<()> {
+    let actual = std::fs::read(path)?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "read-back mismatch: {} byte(s) on disk, expected {}",
+            actual.len(),
+            expected.len()
+        )))
+    }
+}
+
 /// Whether bytes look like a binary file: a NUL byte in the prefix.
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)

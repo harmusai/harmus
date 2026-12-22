@@ -256,6 +256,7 @@ fn redaction_patterns() -> &'static Vec<Regex> {
             r"(?i)bearer\s+[A-Za-z0-9._~+/-]{12,}=*",
             r#"(?i)"?authorization"?\s*:\s*"?(?:bearer|basic|token)?\s*[A-Za-z0-9._~+/=-]{8,}"?"#,
             r#"(?i)"?(api[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|session[_-]?token|token|secret|password)"?\s*[:=]\s*"?[A-Za-z0-9._~+/=-]{8,}"?"#,
+            r"(?i)[?&](?:key|api_key|apikey|access_token)=[^&\s]+",
             r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
         ]
         .iter()
@@ -305,6 +306,14 @@ mod tests {
         assert!(!redacted.contains("sk-abcdefghijklmnopqrstuvwx"));
         assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
         assert!(redacted.contains("[redacted]"));
+    }
+
+    #[test]
+    fn redacts_api_keys_in_urls() {
+        let redacted =
+            redact_secrets("GET https://example.test/v1/models?key=AIzaSyNotARealKey123&alt=sse");
+        assert!(!redacted.contains("AIzaSyNotARealKey123"), "{redacted}");
+        assert!(redacted.contains("alt=sse"), "{redacted}");
     }
 
     #[test]

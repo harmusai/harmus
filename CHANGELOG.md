@@ -4,10 +4,39 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-22
 
 ### Added
 
+- The `project` tool is available to the agent: a bounded repository overview
+  (languages, build systems, entry points, tests, dependencies) and reverse
+  dependency impact analysis for files about to change. `test` and `verify`
+  are registered as first-class tools as well
+- Edits refuse to overwrite a file that changed on disk after the session read
+  it, unless `force` is passed. The check covers agent writes, user edits, and
+  files with uncommitted Git changes that were never read
+- Multi-file patches are validated and applied transactionally; conflict
+  markers introduced by a patch are rejected before anything is written
+- A turn records a persistent task summary that survives compaction and
+  `--resume`, so unfinished work and constraints remain available after a
+  restart
+- `harmus doctor --network` sends one short request to the active model and
+  reports latency or the provider's error. `doctor` also checks terminal
+  capability and size, workspace and agent-directory writability, provider key
+  presence, detected verification commands, and plugin load errors
+- `harmus-tui version` prints the interface version without requiring a TTY, so
+  binary discovery and diagnostics can probe the executable
+
+### Changed
+
+- Verification detection recognizes a `build` script in `package.json` (and
+  still prefers `typecheck`, `lint`, and `check`) and uses the Bun runner when
+  the project declares it
+- A successful verification is invalidated by later file edits, so corrective
+  changes force the checks to run again before the turn can report success
+- Gemini requests authenticate with the `x-goog-api-key` header instead of a
+  query parameter, and tool schemas keep `required` while dropping JSON Schema
+  keys the API rejects, so tool calling works with strict schema validation
 - PageUp/PageDown, Home/End (with an empty prompt), and the mouse wheel scroll
   the transcript. While scrolled, the status line shows the visible row range
   and streaming output no longer moves the view; sending or End returns to the
@@ -36,6 +65,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Malformed tool arguments (code fences, surrounding prose, trailing commas)
+  are repaired before dispatch; arguments that cannot be repaired return a
+  clear error instead of running the tool with empty input
+- An empty model response is retried twice and then reported as an incomplete
+  turn instead of a silent success
+- The TUI checks for a TTY before initializing OpenTUI and explains how to fix
+  a pipe, a supervisor without a PTY, or an SSH session that needs `ssh -t`.
+  A terminal hangup mid-session reports EIO/`output transport failed` with the
+  saved-session recovery command instead of a bare native error
 - The transcript viewport now repaints only the visible rows and reuses a
   cached render between scroll steps, instead of rebuilding the entire
   scrollback on every key
