@@ -9,7 +9,7 @@ use crate::config::{instantiate, Config};
 use crate::context::load_context_files;
 use crate::security::ApprovalRequest;
 use crate::session::{self, Session};
-use crate::system::build_system_prompt;
+use crate::system::build_system_prompt_for;
 use crate::tools::ToolResult;
 use crate::types::{ToolCall, ToolSpec};
 use serde_json::{json, Value};
@@ -254,7 +254,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "agentDir": crate::AGENT_DIR,
                 "globalDir": crate::util::global_agent_dir().to_string_lossy(),
                 "model": model,
-                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals", "review", "checkpoints", "tasks", "repo", "routing", "subagents"],
+                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals", "review", "checkpoints", "tasks", "workflows", "skills", "memory", "repo", "routing", "subagents"],
             }))
         }
         "ping" => Ok(json!("pong")),
@@ -484,8 +484,13 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
             let ignore_patterns = crate::ignore::harmusignore_patterns(&root);
             let external = external_tools_from_params(params)?;
             let extra_specs: Vec<ToolSpec> = external.iter().map(|t| t.spec.clone()).collect();
-            let system_prompt =
-                build_system_prompt(&cwd, &context_files, &extra_specs, &ignore_patterns);
+            let system_prompt = build_system_prompt_for(
+                &config,
+                &cwd,
+                &context_files,
+                &extra_specs,
+                &ignore_patterns,
+            );
 
             let session = Arc::new(Session::new(
                 cwd,
@@ -541,8 +546,13 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
             let ignore_patterns = crate::ignore::harmusignore_patterns(&root);
             let external = external_tools_from_params(params)?;
             let extra_specs: Vec<ToolSpec> = external.iter().map(|t| t.spec.clone()).collect();
-            let system_prompt =
-                build_system_prompt(&cwd, &context_files, &extra_specs, &ignore_patterns);
+            let system_prompt = build_system_prompt_for(
+                &config,
+                &cwd,
+                &context_files,
+                &extra_specs,
+                &ignore_patterns,
+            );
 
             let session = Arc::new(Session::resume(
                 &path,
@@ -848,6 +858,182 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "tasks": session.task_list(),
                 "current": session.current_task(),
             }))
+        }
+        "tasks.list" => {
+            let plan = match param_str(params, "sessionId") {
+                Some(id) => session_by_id(state, id)?.plan(),
+                None => None,
+            };
+            match plan {
+                Some(plan) => Ok(json!({
+                    "plan": plan.to_json(),
+                    "rendered": plan.render(),
+                    "summary": plan.summary_line(),
+                })),
+                None => Ok(json!({ "plan": null, "rendered": "", "summary": "" })),
+            }
+        }
+        "tasks.show" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("tasks.show: missing sessionId")?;
+            let task = param_str(params, "task").ok_or("tasks.show: missing task")?;
+            let session = session_by_id(state, session_id)?;
+            let plan = session
+                .plan()
+                .ok_or("tasks.show: session has no task graph")?;
+            let index = plan
+                .find_task(task)
+                .ok_or_else(|| format!("tasks.show: no task matching `{task}`"))?;
+            let step = &plan.steps[index];
+            Ok(json!({
+                "task": step,
+                "status": plan.effective_status(index).as_str(),
+                "blocked": plan.is_blocked(index),
+                "ready": plan.is_ready(index),
+                "dependsOn": plan.dependencies.iter().filter(|d| d.from == index).map(|d| plan.steps[d.to].id.clone()).collect::<Vec<_>>(),
+            }))
+        }
+        "tasks.cancel" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("tasks.cancel: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            let mut plan = session
+                .plan()
+                .ok_or("tasks.cancel: session has no task graph")?;
+            match param_str(params, "task") {
+                Some(task) => {
+                    let index = plan
+                        .find_task(task)
+                        .ok_or_else(|| format!("tasks.cancel: no task matching `{task}`"))?;
+                    plan.cancel(index)?;
+                }
+                None => plan.cancel_all(),
+            }
+            session.set_plan(plan.clone());
+            Ok(json!({ "plan": plan.to_json(), "summary": plan.summary_line() }))
+        }
+        "tasks.retry" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("tasks.retry: missing sessionId")?;
+            let task = param_str(params, "task").ok_or("tasks.retry: missing task")?;
+            let session = session_by_id(state, session_id)?;
+            let mut plan = session
+                .plan()
+                .ok_or("tasks.retry: session has no task graph")?;
+            let index = plan
+                .find_task(task)
+                .ok_or_else(|| format!("tasks.retry: no task matching `{task}`"))?;
+            plan.retry(index)?;
+            session.set_plan(plan.clone());
+            Ok(json!({ "plan": plan.to_json(), "summary": plan.summary_line() }))
+        }
+        "workflows.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let workflows = crate::workflow::discover(&config.project_root);
+            Ok(json!({ "workflows": workflows }))
+        }
+        "workflows.show" => {
+            let name = param_str(params, "name").ok_or("workflows.show: missing name")?;
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let workflow = crate::workflow::find(&config.project_root, name)
+                .ok_or_else(|| format!("workflows.show: no workflow named `{name}`"))?;
+            Ok(json!({
+                "workflow": workflow,
+                "rendered": workflow.render(),
+                "issues": crate::workflow::validate(&workflow),
+            }))
+        }
+        "agents.list" => Ok(json!({
+            "agents": crate::subagent::AgentRole::ALL.iter().map(|role| json!({
+                "role": role.as_str(),
+                "description": role.description(),
+                "readOnly": role.read_only(),
+                "writesFiles": role.writes_files(),
+                "tools": role.allowed_tools(),
+            })).collect::<Vec<_>>(),
+        })),
+        "skills.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let catalog = crate::skills::discover(&config.project_root);
+            Ok(json!({ "skills": catalog.skills, "issues": catalog.issues }))
+        }
+        "skills.validate" => {
+            let name = param_str(params, "name");
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let catalog = crate::skills::discover(&config.project_root);
+            match name {
+                Some(name) => {
+                    let skill = catalog
+                        .find(name)
+                        .ok_or_else(|| format!("skills.validate: no skill named `{name}`"))?;
+                    Ok(json!({
+                        "issues": crate::skills::validate(skill),
+                        "blocker": crate::skills::activation_blocker(skill),
+                    }))
+                }
+                None => Ok(json!({
+                    "issues": catalog.issues,
+                    "skills": catalog.skills.iter().map(|skill| json!({
+                        "name": skill.name,
+                        "issues": crate::skills::validate(skill),
+                    })).collect::<Vec<_>>(),
+                })),
+            }
+        }
+        "skills.setStatus" => {
+            let name = param_str(params, "name").ok_or("skills.setStatus: missing name")?;
+            let status = param_str(params, "status")
+                .and_then(crate::skills::SkillStatus::parse)
+                .ok_or("skills.setStatus: status must be active, draft, or disabled")?;
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let path = crate::skills::set_status(&config.project_root, name, status)?;
+            Ok(json!({ "ok": true, "path": path, "status": status.as_str() }))
+        }
+        "memory.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let store = crate::memory::load(&config.project_root);
+            Ok(json!({ "entries": store.entries, "issues": store.issues }))
+        }
+        "memory.search" => {
+            let query = param_str(params, "query").ok_or("memory.search: missing query")?;
+            let limit = params.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            Ok(json!({
+                "entries": crate::memory::search(&config.project_root, query, limit),
+            }))
+        }
+        "repo.index" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let force = params
+                .get("refresh")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let (index, stats) =
+                crate::index::refresh(&config.project_root, force, config.index.max_files);
+            Ok(json!({
+                "stats": stats,
+                "files": index.files.len(),
+                "edges": index.edges.len(),
+                "entryPoints": index.entry_points(),
+                "modules": index.modules(),
+            }))
+        }
+        "repo.symbol" => {
+            let path = param_str(params, "path").ok_or("repo.symbol: missing path")?;
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let full = config.project_root.join(path);
+            let text = std::fs::read_to_string(&full)
+                .map_err(|e| format!("repo.symbol: cannot read {}: {e}", full.display()))?;
+            Ok(json!({ "definitions": crate::symbols::definitions_in(&full, &text) }))
         }
         "checkpoint.list" => {
             let cwd = cwd_of(params);

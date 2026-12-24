@@ -165,6 +165,8 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "test",
     "verify",
     "update_plan",
+    "skill",
+    "memory",
 ];
 
 /// All built-in tools in registry order.
@@ -185,6 +187,8 @@ pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
         Box::new(test::TestTool),
         Box::new(verify::VerifyTool),
         Box::new(update_plan::UpdatePlanTool),
+        Box::new(skill::SkillTool),
+        Box::new(memory::MemoryTool),
     ]
 }
 
@@ -282,6 +286,21 @@ pub fn input_preview(name: &str, input: &Value) -> String {
                 .unwrap_or(0);
             format!("{steps} step(s)")
         }
+        "skill" => match str_field(input, "name") {
+            Some(name) => format!(
+                "{} {name}",
+                str_field(input, "action").unwrap_or_else(|| "list".into())
+            ),
+            None => str_field(input, "action").unwrap_or_else(|| "list".into()),
+        },
+        "memory" => match str_field(input, "text").or_else(|| str_field(input, "query")) {
+            Some(text) => format!(
+                "{} {}",
+                str_field(input, "action").unwrap_or_else(|| "search".into()),
+                crate::util::truncate_str(&text, 60)
+            ),
+            None => str_field(input, "action").unwrap_or_else(|| "list".into()),
+        },
         _ => serde_json::to_string(input).unwrap_or_default(),
     }
 }
@@ -379,8 +398,10 @@ pub mod git;
 pub mod glob;
 pub mod grep;
 pub mod ls;
+pub mod memory;
 pub mod project;
 pub mod read;
+pub mod skill;
 pub mod test;
 pub mod update_plan;
 pub mod verify;

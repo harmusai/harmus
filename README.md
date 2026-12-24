@@ -136,6 +136,37 @@ Each variable also has an `HARMUS_`-prefixed alias (for example `HARMUS_ANTHROPI
 
 Full details in [docs/models.md](docs/models.md).
 
+## Autonomous workflows
+
+Complex requests become a task graph: each task has an id, objective,
+assigned role, priority, dependencies, files, verification requirements, and
+status. Harmus schedules ready tasks, runs independent read-only work in
+parallel, serializes writes, enforces per-task budgets and deadlines, and
+reports conflicts instead of overwriting another task's changes.
+
+| Capability | What it does | Default |
+| --- | --- | --- |
+| Task graph | dependencies, retries, cancellation, persisted per session | always available |
+| Subagents | `research`, `planning`, `coding`, `testing`, `review`, `debugging` roles over the same agent loop | `subagents.enabled: false` |
+| Workflows | feature development, bug investigation, refactoring, code review, test generation, documentation | `workflows.enabled: true`, approval required |
+| Skills | reusable Markdown procedures with validation and activation checks | `skills.enabled: true` |
+| Memory | curated project facts, deduplicated, secret-free, persisted | `memory.enabled: true` |
+| Index | incremental file/import/symbol index for impact analysis | `index.enabled: true` |
+
+```sh
+harmus workflows                                  # list
+harmus workflows run bug-investigation "flaky test in ci" --yes
+harmus tasks                                      # state of the last task graph
+harmus agents                                     # roles and limits
+harmus autonomy                                   # what will ask for approval
+```
+
+Delegation and file-writing subagents stay off until you enable them. The
+parent agent remains responsible for the overall task and reviews subagent
+results before integrating them. See [docs/orchestration.md](docs/orchestration.md),
+[docs/skills.md](docs/skills.md), [docs/memory.md](docs/memory.md), and
+[docs/autonomy.md](docs/autonomy.md).
+
 ## Context files
 
 `harmus.md` is the Harmus context file: project instructions loaded into every session. Harmus also loads other well-known markdown files automatically.
@@ -166,7 +197,10 @@ The `.harmus/` directory is Harmus's project home:
 ├── checkpoints/      # pre-write snapshots for safe restoration
 ├── context/          # extra markdown injected into the system prompt
 ├── agents/           # agent notes (.md)
-├── skills/           # skill docs (.md)
+├── skills/           # skill docs (.md); proposed/ holds agent proposals
+├── workflows/        # project workflow definitions (.json)
+├── memory.jsonl      # durable project memory
+├── index/            # incremental repository index cache
 └── plugins/          # local plugins (TypeScript)
 ```
 
@@ -231,6 +265,13 @@ The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packa
 | `harmus review [--staged] [--focus text] [paths…]` | Read-only review of the current changes |
 | `harmus checkpoint [list\|restore]` | Inspect or restore agent-generated changes |
 | `harmus map [--json]` | Repository languages, build systems, tests, and entry points |
+| `harmus index [--refresh] [--json]` | Incremental repository index: files, imports, symbols, entry points |
+| `harmus tasks [list\|show\|cancel\|retry]` | Inspect or change a session's task graph |
+| `harmus workflows [list\|show\|run]` | Run a reusable engineering workflow |
+| `harmus skills [list\|show\|validate\|approve\|disable]` | Project and global skills |
+| `harmus memory [list\|search\|add\|forget\|prune]` | Durable project memory |
+| `harmus agents [--json]` | Subagent roles and delegation limits |
+| `harmus autonomy [--json]` | Autonomy level and approval policy |
 | `harmus models [--set id]` | Model catalog and selection |
 | `harmus init` | Scaffold `.harmus/`, `harmus.md`, `.harmusignore` |
 | `harmus context [--render]` | Show which markdown files load, and in what order |
@@ -256,8 +297,15 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
   skipped.
 - Checkpoint restoration refuses to overwrite files changed after Harmus
   wrote them, and never runs destructive Git commands.
-- Experimental subagents are disabled by default, cannot delegate again, and
-  inherit the parent's approval policy.
+- Subagents are disabled by default, cannot delegate again, and inherit the
+  parent's autonomy level and approval hook. Roles that write files require
+  `subagents.allowImplementation`, and write tasks run one at a time.
+- Autonomy levels (`assisted`, `supervised`, `trusted`) decide when changes
+  need approval; publishing commands always need it. See
+  [docs/autonomy.md](docs/autonomy.md).
+- Skills and memory cannot grant permissions or bypass approvals. Proposed
+  skills stay inert until you activate them, and memory refuses
+  credential-shaped text.
 
 ## Troubleshooting
 

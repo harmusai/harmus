@@ -67,6 +67,10 @@ Reports we are especially interested in:
 - **Trust your plugins.** Plugins run as TypeScript on Bun with your user's permissions. Only install plugins you have reviewed.
 - **Inspect before piping to a shell.** You can read [`install.sh`](install.sh) and [`install.ps1`](install.ps1) before running them.
 - **Mind context files.** Markdown files loaded into the system prompt (`harmus.md`, `AGENTS.md`, and others) influence the agent. Review them in repositories you did not write, using `harmus context`.
+- **Keep autonomy conservative.** `supervised` (the default) asks before destructive commands and always before publishing. `assisted` asks before every change; `trusted` still asks before publishing. Check the active policy with `harmus autonomy` and see [docs/autonomy.md](docs/autonomy.md).
+- **Review delegated work.** Subagents inherit your approval policy and cannot raise it, but they act on model output. Leave `subagents.enabled` off, and `subagents.allowImplementation` off, until you trust the plans being produced.
+- **Treat skills and memory as input, not authority.** A skill cannot grant permissions, and proposed skills stay inert until activated. Memory refuses credential-shaped text, but review entries with `harmus memory` before sharing a repository.
+- **Audit what ran.** `harmus tasks`, `harmus sessions show <id>`, and the checkpoint list reconstruct every task, tool call, and file change after the fact.
 
 ## Third-party components
 

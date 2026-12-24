@@ -8,6 +8,7 @@ target/
 # Harmus runtime state
 .harmus/sessions/
 .harmus/cache/
+.harmus/index/
 
 # OpenTUI native library is fetched per-platform by scripts/fetch-opentui-native.sh
 crates/opentui-native/

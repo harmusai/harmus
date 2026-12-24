@@ -80,6 +80,15 @@ export function renderEvent(event: CoreEvent): string | null {
                         return dim(
                                 `# subagent ${event.role ?? "?"} ${event.status ?? ""}: ${event.summary ?? ""}`.trimEnd(),
                         );
+                case "task": {
+                        const status = event.status ?? "";
+                        const agent = event.agent ? ` ${dim(event.agent)}` : "";
+                        const summary = event.summary ? dim(` — ${event.summary}`) : "";
+                        const mark = status === "completed" ? green("✓") : status === "failed" || status === "conflict" ? red("✗") : status === "started" ? accent("●") : dim("○");
+                        return `${mark} ${dim(event.id ?? "")}${agent} ${event.title ?? ""}${summary}`.trimEnd();
+                }
+                case "workflow":
+                        return dim(`# workflow ${event.name ?? "?"} ${event.status ?? ""}: ${event.summary ?? ""}`.trimEnd());
                 default:
                         return null;
         }

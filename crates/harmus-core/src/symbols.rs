@@ -102,6 +102,33 @@ fn language_for(path: &Path) -> Option<usize> {
         .position(|l| l.extensions.contains(&ext.as_str()))
 }
 
+/// Definition names in one file, for the repository index.
+pub fn definitions_in(path: &Path, text: &str) -> Vec<String> {
+    let Some(lang_index) = language_for(path) else {
+        return Vec::new();
+    };
+    let patterns: &[Regex] = compiled()
+        .iter()
+        .find(|(i, _)| *i == lang_index)
+        .map(|(_, p)| p.as_slice())
+        .unwrap_or(&[]);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        for pattern in patterns {
+            if let Some(captures) = pattern.captures(line) {
+                if let Some(name) = captures.name("name") {
+                    let name = name.as_str().to_string();
+                    if !KEYWORDS.contains(&name.as_str()) && !out.contains(&name) {
+                        out.push(name);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 const KEYWORDS: &[&str] = &[
     "if", "for", "while", "switch", "catch", "return", "function", "match", "loop", "with", "else",
     "new", "typeof", "await", "yield", "throw", "case", "do", "try",

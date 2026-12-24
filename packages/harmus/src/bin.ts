@@ -12,6 +12,8 @@
  *   harmus sessions [show <id>]  saved sessions
  *   harmus plugins [create|run]  plugin management
  *   harmus config [get|set]      settings
+ *   harmus tasks|workflows|skills|memory|agents|index|autonomy
+ *                                task graph, workflows, skills, memory, roles, index
  *   harmus doctor                environment self-test
  *   harmus version
  */
@@ -47,6 +49,13 @@ ${accent("COMMANDS")}
   review             review current changes without modifying files
   checkpoint         list or restore agent-generated changes
   map                repository overview: languages, build, tests, entry points
+  index              build or refresh the incremental repository index
+  tasks              list/show/cancel/retry a session's task graph
+  workflows          list/show/run reusable engineering workflows
+  skills             list/show/validate/approve/disable project skills
+  memory             list/search/add/forget/prune durable project memory
+  agents             list specialized subagent roles
+  autonomy           show the autonomy level and approval policy
   doctor             environment and self-test report
   version            print the version
 
@@ -111,8 +120,15 @@ async function main(): Promise<number> {
                         const result = spawnSync(findCore(), ["checkpoint", ...rest], { stdio: "inherit" });
                         return result.status ?? 1;
                 }
-                case "map": {
-                        const result = spawnSync(findCore(), ["map", ...rest], { stdio: "inherit" });
+                case "map":
+                case "index":
+                case "tasks":
+                case "workflows":
+                case "skills":
+                case "memory":
+                case "agents":
+                case "autonomy": {
+                        const result = spawnSync(findCore(), [cmd, ...rest], { stdio: "inherit" });
                         return result.status ?? 1;
                 }
                 case "version":

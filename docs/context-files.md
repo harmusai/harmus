@@ -75,6 +75,21 @@ Explicit `read`/`edit`/`write` calls are not blocked — the file is
 worked in when the user (or task) names it directly; discovery is what
 the ignore rules govern.
 
+## Skills, memory, and the index
+
+Three other stores sit beside the markdown context:
+
+| Store | Path | Loaded |
+| --- | --- | --- |
+| Skills | `.harmus/skills/`, `~/.harmus/skills/` | index in the prompt; full text on activation ([skills.md](skills.md)) |
+| Memory | `.harmus/memory.jsonl`, `~/.harmus/memory.jsonl` | bounded index in the prompt ([memory.md](memory.md)) |
+| Index | `.harmus/index/` | on demand for impact analysis and the `project` tool |
+
+Markdown under `.harmus/skills/` is also part of the ordinary context
+directories, so a skill's text can appear both as structured context and
+through skill activation. Keep skill bodies short and procedural to avoid
+duplicating the same instructions twice in the prompt.
+
 ## Sessions and where context appears
 
 Context files load at session creation (`harmus tui`, `harmus ask`, or

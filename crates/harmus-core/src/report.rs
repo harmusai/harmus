@@ -324,6 +324,7 @@ mod tests {
                 title: "write tests".into(),
                 status: StepStatus::Failed,
                 note: String::new(),
+                ..Default::default()
             }],
         );
         let report = FinalReport::build(
@@ -365,6 +366,7 @@ mod tests {
                 title: "finish work".into(),
                 status: StepStatus::Pending,
                 note: String::new(),
+                ..Default::default()
             }],
         );
         let report = FinalReport::build(

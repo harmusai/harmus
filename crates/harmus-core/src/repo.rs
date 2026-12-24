@@ -159,7 +159,7 @@ pub fn language_name(path: &Path) -> &'static str {
     }
 }
 
-fn is_source(path: &Path) -> bool {
+pub(crate) fn is_source(path: &Path) -> bool {
     matches!(
         language_name(path),
         "rust"
@@ -693,7 +693,7 @@ pub fn dependency_graph(root: &Path) -> DepGraph {
     DepGraph { nodes, edges }
 }
 
-fn imports_for(path: &Path, text: &str) -> Vec<String> {
+pub(crate) fn imports_for(path: &Path, text: &str) -> Vec<String> {
     match language_name(path) {
         "rust" => rust_imports(path, text),
         "typescript" | "javascript" => js_imports(text),
@@ -791,7 +791,7 @@ fn go_imports(text: &str) -> Vec<String> {
     out
 }
 
-fn resolve_import(root: &Path, from: &Path, target: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_import(root: &Path, from: &Path, target: &str) -> Option<PathBuf> {
     let from_dir = from.parent().unwrap_or(Path::new(""));
     let candidates: Vec<PathBuf> = if let Some(name) = target.strip_prefix("mod:") {
         vec![

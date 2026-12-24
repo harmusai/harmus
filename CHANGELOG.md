@@ -4,6 +4,74 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-24
+
+### Added
+
+- Task graphs. A plan is now a dependency-aware set of tasks with id,
+  objective, assigned role, priority, affected files, verification
+  requirements, status, attempts, and results. Dependencies cannot form
+  cycles, a step cannot start before its dependencies complete, and a failed
+  dependency blocks its dependents while unrelated tasks continue
+- Subagent orchestration. `research`, `planning`, `coding`, `testing`,
+  `review`, and `debugging` run on the same agent loop with role-specific
+  tools and model routing. The orchestrator schedules ready tasks, runs
+  independent read-only work in parallel up to `subagents.maxParallel`,
+  serializes write tasks, enforces step, tool-call, token, and wall-clock
+  budgets, propagates cancellation, and reports conflicts when two tasks
+  change the same file
+- Reusable workflows. `feature-development`, `bug-investigation`,
+  `refactoring`, `code-review`, `test-generation`, and `documentation` are
+  defined as data with per-step roles, dependencies, and verification, and
+  can be added or overridden in `.harmus/workflows/`. `harmus workflows run`
+  executes one and reports per-task results
+- Skills. Markdown procedures under `.harmus/skills` and `~/.harmus/skills`
+  with optional frontmatter, validation, compatibility checks, activation,
+  and lifecycle commands. The agent can propose new skills, which are written
+  as `status: proposed` and never overwrite an existing skill
+- Project memory. Curated facts in `.harmus/memory.jsonl` (and the global
+  store) with kinds, sources, files, tags, pinning, expiry, duplicate merging,
+  relevance-scored retrieval, and refusal to store credential-shaped text
+- Repository index. An incremental index of files, imports, symbols, entry
+  points, and reverse dependencies that reuses unchanged files by hash and
+  backs impact analysis without loading the repository into context
+- Autonomy levels. `assisted`, `supervised`, and `trusted` gate mutating
+  tools; publishing commands and download-pipes always require approval.
+  `harmus autonomy` reports the active policy
+- Risk-based verification. The detected checks follow the change: Rust
+  crates, TypeScript packages, Python projects, database migrations, and
+  documentation each get the relevant build, test, lint, and format steps
+- Session recovery. A resumed session restores its task graph; steps that
+  were running or awaiting approval return to `pending` with a note instead
+  of being assumed complete
+- TUI task board and workflow visibility: workflow name, task counts, the
+  running task and its role, failures, and cancellation, plus `/tasks` and
+  `/workflow`
+- CLI: `harmus index`, `harmus tasks`, `harmus workflows`, `harmus skills`,
+  `harmus memory`, `harmus agents`, and `harmus autonomy`, with matching
+  `harmus-core` subcommands
+- JSON-RPC: `tasks.list`, `tasks.show`, `tasks.cancel`, `tasks.retry`,
+  `workflows.list`, `workflows.show`, `agents.list`, `skills.list`,
+  `skills.validate`, `skills.setStatus`, `memory.list`, `memory.search`,
+  `repo.index`, and `repo.symbol`; `task` and `workflow` events on the agent
+  stream
+- Documentation: [docs/orchestration.md](docs/orchestration.md),
+  [docs/skills.md](docs/skills.md), [docs/memory.md](docs/memory.md), and
+  [docs/autonomy.md](docs/autonomy.md)
+
+### Changed
+
+- Subagents are controlled by default: delegation is off, write roles need
+  `subagents.allowImplementation`, and every role inherits the parent's
+  approval hook and cannot delegate again
+- The plugin SDK event union includes `task` and `workflow`, so plugin UIs can
+  render orchestration progress
+
+### Fixed
+
+- Task cancellation blocks dependents instead of leaving them runnable, and a
+  failed task no longer invalidates unrelated completed work
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

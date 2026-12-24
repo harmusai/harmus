@@ -50,6 +50,12 @@ transcript. Cancellation sets an atomic flag that the provider checks between
 stream chunks; the worker returns `cancelled`, the UI shows a neutral notice,
 and the session is ready for the next turn.
 
+Task and workflow events drive a compact board in the status area: the
+workflow name, completed/total counts, the running task with its assigned
+role, and failures. `/tasks` prints the board or the session plan and
+`/workflow` lists, shows, and runs workflows on a worker thread, so the
+interface stays responsive while subagents run.
+
 Before OpenTUI is initialized, `harmus-tui` verifies that stdin and stdout are
 TTYs and exits with code 2 and an actionable message otherwise. If the PTY
 disappears mid-session (SSH hangup, terminal closed), the native drain fails
@@ -80,6 +86,13 @@ one JSON object per line.
 | `session.changes` | files changed by the agent |
 | `task.begin` / `task.end` / `task.list` | task workspaces |
 | `repo.map` / `repo.dependencies` / `repo.impact` | repository overview and dependency graph |
+| `repo.index` / `repo.symbol` | refresh the incremental index; definitions in one file |
+| `tasks.list` / `tasks.show` | read the persisted task graph |
+| `tasks.cancel` / `tasks.retry` | change task state and persist it |
+| `workflows.list` / `workflows.show` | workflow definitions and diagnostics |
+| `agents.list` | subagent roles, modes, and tools |
+| `skills.list` / `skills.validate` / `skills.setStatus` | skill catalog and lifecycle |
+| `memory.list` / `memory.search` | project memory |
 | `review.run` | read-only code review |
 | `session.plan` `{sessionId, goal}` | plan without offering tools |
 | `session.cancel` `{sessionId}` | cancel the running request |
@@ -91,8 +104,8 @@ one JSON object per line.
 
 **Core → client (notifications):** `harmus/event` carries the agent
 stream — `turn_start`, `text_delta`, `tool_start`, `tool_end`, `usage`,
-`turn_end`, `plan`, `compaction`, `verification`, `subagent`, and
-`notice`.
+`turn_end`, `plan`, `compaction`, `verification`, `subagent`, `task`,
+`workflow`, and `notice`.
 
 **Core → client (requests):** when the model calls a *plugin* tool, the
 core sends a `harmus/externalTool` request with `{name, input}` and blocks
@@ -133,6 +146,75 @@ One `session.send` request:
 Planning mode uses the same provider without tools: the goal goes in, a
 JSON plan comes out, and the plan is stored on the session. `update_plan`
 lets the model revise it during execution.
+
+## Task graph and orchestration
+
+A plan is a DAG of tasks (`crates/harmus-core/src/plan.rs`): id, objective,
+assigned role, priority, files, verification, status, attempts, timing, and
+results. `Plan` enforces the invariants the rest of the system relies on:
+dependencies cannot form cycles, a step cannot start before its dependencies
+complete, and a failed dependency blocks its dependents.
+
+`orchestrator.rs` runs a plan: it selects ready steps, groups non-overlapping
+read-only work up to `subagents.maxParallel`, serializes write roles, enforces
+per-task budgets and deadlines, records every transition, and reports
+conflicts when two independent tasks change the same file. `subagent.rs`
+defines the roles (`research`, `planning`, `coding`, `testing`, `review`,
+`debugging`) as tool subsets and model routing over the same agent loop, plus
+the watchdog that cancels a subagent that overruns its deadline.
+
+Plans are persisted as `plan` records in the transcript. On resume, steps that
+were running or awaiting approval return to `pending` with an explanatory note
+so an interrupted operation is retried rather than assumed complete.
+
+## Workflows
+
+`workflow.rs` stores reusable multi-step procedures as data: a name, version,
+description, and ordered steps with `dependsOn`, role, files, and verification.
+Built-in workflows cover feature development, bug investigation, refactoring,
+code review, test generation, and documentation. `.harmus/workflows/*.json`
+adds or overrides project workflows. Running one converts it to the same task
+graph above, so scheduling, budgets, retries, conflict detection, and recovery
+are shared rather than reimplemented.
+
+## Skills
+
+`skills.rs` discovers Markdown skills under `.harmus/skills` and
+`~/.harmus/skills`, parses optional frontmatter, validates metadata, and
+reports diagnostics. Active skills contribute a compact index to the system
+prompt; full instructions load on activation after compatibility checks.
+Agent-proposed skills are written to `.harmus/skills/proposed` with
+`status: proposed` and never overwrite an existing skill. Skills cannot grant
+permissions: declared permissions are informational, and the approval policy
+applies unchanged. See [skills.md](skills.md).
+
+## Project memory
+
+`memory.rs` keeps curated repository facts in `.harmus/memory.jsonl` and
+`~/.harmus/memory.jsonl`: kind, text, source, files, tags, pin and expiry
+state. Writes reject credential-shaped text and oversized entries; duplicate
+text updates the existing entry. Retrieval scores token overlap plus pinned
+and kind bonuses, and the system prompt carries a bounded index of pinned and
+recent entries. See [memory.md](memory.md).
+
+## Repository index
+
+`index.rs` builds an incremental index of source files: path, language, size,
+hash, imports, and symbols, plus a reverse-dependency graph. Unchanged files
+are reused by hash, so a refresh after a small edit re-parses only what
+changed. `symbols.rs` extracts definitions per language with line-oriented
+heuristics rather than a universal parser. The index feeds impact analysis and
+the `project` tool without loading the repository into model context. See
+[orchestration.md](orchestration.md).
+
+## Autonomy and approvals
+
+`security.rs` holds the approval policy. `AutonomyLevel` (`assisted`,
+`supervised`, `trusted`) decides when mutating tools need approval;
+`bash_approval` classifies shell commands; publishing commands and
+download-pipes always need approval. `tool_approval` combines both and runs
+before every tool call, in the parent and in every subagent. See
+[autonomy.md](autonomy.md).
 
 ## Model providers
 
@@ -185,7 +267,10 @@ additive.
 
 `harmus sessions` lists, shows, searches, resumes, renames, and deletes
 transcripts. Resuming loads the recorded messages and plan, restores the
-usage counters, and continues appending to the same file. Session
+usage counters, and continues appending to the same file. Interrupted task
+steps are recovered: `in_progress` and `awaiting_approval` steps return to
+`pending` with a note, completed and failed steps keep their results, and the
+recovery count is reported (`recoveredTasks`). Session
 transcripts are excluded from Git status summaries because they are
 Harmus state, not user changes.
 
