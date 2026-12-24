@@ -17,6 +17,9 @@ pub mod diagnostics;
 pub mod failure;
 pub mod git;
 pub mod ignore;
+pub mod index;
+pub mod memory;
+pub mod orchestrator;
 pub mod patch;
 pub mod plan;
 pub mod process;
@@ -27,6 +30,7 @@ pub mod review;
 pub mod rpc;
 pub mod security;
 pub mod session;
+pub mod skills;
 pub mod subagent;
 pub mod symbols;
 pub mod system;
@@ -35,6 +39,7 @@ pub mod tools;
 pub mod types;
 pub mod util;
 pub mod verify;
+pub mod workflow;
 
 /// Core crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

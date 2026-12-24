@@ -297,6 +297,114 @@ impl VerificationReport {
     }
 }
 
+/// Which checks apply to a set of changed files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckPlan {
+    pub commands: Vec<String>,
+    /// Checks deliberately not run, with the reason.
+    pub skipped: Vec<String>,
+    /// One-line explanation of why this plan applies.
+    pub reason: String,
+}
+
+impl CheckPlan {
+    pub fn is_empty(&self) -> bool {
+        self.commands.is_empty()
+    }
+}
+
+/// Choose checks based on what changed.
+///
+/// Documentation-only changes run no build checks. Source changes run the
+/// project's compile/lint and test commands. Manifest and configuration
+/// changes are treated as code because they can break the build. When the
+/// changed files do not match the detected project, the project's checks run
+/// anyway: a wrong guess is safer than skipping verification.
+pub fn checks_for_paths(profile: &ProjectProfile, paths: &[String]) -> CheckPlan {
+    let mut kinds: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+    for path in paths {
+        kinds.insert(classify_change(path));
+    }
+    // Only a documentation-only change skips checks. Unknown file types are
+    // treated as code: skipping verification is the expensive mistake.
+    let code_changed = kinds.iter().any(|kind| *kind != "docs");
+    if !code_changed {
+        let reason = if kinds.is_empty() {
+            "no files changed"
+        } else {
+            "documentation-only change"
+        };
+        return CheckPlan {
+            commands: Vec::new(),
+            skipped: profile
+                .verify_commands
+                .iter()
+                .chain(profile.test_commands.iter())
+                .map(|command| format!("{command} — {reason}"))
+                .collect(),
+            reason: reason.to_string(),
+        };
+    }
+    let mut commands = profile.verify_commands.clone();
+    for command in &profile.test_commands {
+        if !commands.contains(command) {
+            commands.push(command.clone());
+        }
+    }
+    let reason = format!(
+        "changed: {}",
+        kinds.into_iter().collect::<Vec<_>>().join(", ")
+    );
+    CheckPlan {
+        commands,
+        skipped: Vec::new(),
+        reason,
+    }
+}
+
+fn classify_change(path: &str) -> &'static str {
+    let lower = path.to_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    if matches!(
+        file,
+        "cargo.toml" | "cargo.lock" | "package.json" | "bun.lock" | "bun.lockb"
+    ) {
+        return "manifest";
+    }
+    if matches!(
+        file,
+        "pyproject.toml" | "requirements.txt" | "setup.py" | "go.mod" | "go.sum"
+    ) {
+        return "manifest";
+    }
+    match lower.rsplit('.').next().unwrap_or("") {
+        "rs" => "rust",
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => "node",
+        "py" | "pyi" => "python",
+        "go" => "go",
+        "md" | "mdx" | "rst" => "docs",
+        "toml" | "yaml" | "yml" | "json" | "ini" | "cfg" => "config",
+        _ => {
+            if lower.starts_with("docs/") {
+                "docs"
+            } else {
+                "other"
+            }
+        }
+    }
+}
+
+/// Run the commands selected by a check plan.
+pub fn run_check_plan(
+    plan: &CheckPlan,
+    cwd: &Path,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> VerificationReport {
+    run_commands(&plan.commands, cwd, cancel, timeout)
+}
+
 /// Run every verify command in order. A command that times out or is
 /// cancelled stops the run.
 pub fn run_verification(
@@ -380,6 +488,50 @@ fn run_commands(
 mod tests {
     use super::*;
     use crate::config::VerifySettings;
+
+    fn profile() -> ProjectProfile {
+        ProjectProfile {
+            kind: ProjectKind::Rust,
+            root: ".".into(),
+            verify_commands: vec!["cargo check".into(), "cargo clippy".into()],
+            test_commands: vec!["cargo test".into()],
+        }
+    }
+
+    #[test]
+    fn documentation_only_changes_skip_checks() {
+        let plan = checks_for_paths(
+            &profile(),
+            &["docs/architecture.md".into(), "README.md".into()],
+        );
+        assert!(plan.is_empty());
+        assert_eq!(plan.reason, "documentation-only change");
+        assert!(!plan.skipped.is_empty());
+    }
+
+    #[test]
+    fn source_changes_run_build_and_tests() {
+        let plan = checks_for_paths(&profile(), &["crates/core/src/plan.rs".into()]);
+        assert_eq!(
+            plan.commands,
+            vec!["cargo check", "cargo clippy", "cargo test"]
+        );
+        assert!(plan.reason.contains("rust"), "{}", plan.reason);
+    }
+
+    #[test]
+    fn manifests_and_unknown_files_are_treated_as_code() {
+        for path in ["Cargo.toml", "scripts/deploy.sh", "data.txt"] {
+            let plan = checks_for_paths(&profile(), &[path.to_string()]);
+            assert!(!plan.is_empty(), "{path} should run checks");
+        }
+    }
+
+    #[test]
+    fn mixed_documentation_and_code_runs_checks() {
+        let plan = checks_for_paths(&profile(), &["README.md".into(), "src/lib.rs".into()]);
+        assert!(!plan.is_empty());
+    }
 
     #[test]
     fn detects_projects() {

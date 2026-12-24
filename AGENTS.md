@@ -31,6 +31,7 @@ cd crates && cargo build
 | Test TypeScript | `bun test` |
 | Run without installing | `bun packages/harmus/src/bin.ts ask "<task>" --model mock/echo` |
 | Check environment | `bun packages/harmus/src/bin.ts doctor` |
+| Inspect tasks/skills/memory | `bun packages/harmus/src/bin.ts tasks\|skills\|memory` |
 
 Use `--model mock/echo` for offline testing. Never require a real API key or network access in tests.
 
@@ -81,6 +82,15 @@ Use `--model mock/echo` for offline testing. Never require a real API key or net
 | Looking for | Go to |
 | --- | --- |
 | Built-in tools (read, write, edit, bash, glob, grep, ls) | `crates/harmus-core` |
+| Task graph, dependencies, retries, recovery | `crates/harmus-core/src/plan.rs` |
+| Orchestration, budgets, conflicts | `crates/harmus-core/src/orchestrator.rs` |
+| Agent roles and delegation | `crates/harmus-core/src/subagent.rs` |
+| Workflows and their definitions | `crates/harmus-core/src/workflow.rs` |
+| Skills discovery and validation | `crates/harmus-core/src/skills.rs` |
+| Project memory | `crates/harmus-core/src/memory.rs` |
+| Repository index and symbols | `crates/harmus-core/src/index.rs`, `symbols.rs` |
+| Autonomy levels and approvals | `crates/harmus-core/src/security.rs` |
+| CLI subcommands for the above | `crates/harmus-core/src/main.rs`, `cli_extra.rs` |
 | TUI event loop, transcript, rendering | `crates/harmus-tui` (`main.rs`, `transcript.rs`, `render.rs`) |
 | CLI commands and config | `packages/harmus` |
 | Plugin API | `packages/harmus-plugin-sdk` |

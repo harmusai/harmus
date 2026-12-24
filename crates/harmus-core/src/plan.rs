@@ -4,47 +4,101 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Status of one plan step.
+/// Status of one plan step (task).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
+    /// Known but not started; may still be waiting on a dependency.
     Pending,
+    /// Dependencies are satisfied and the step can start now.
+    Ready,
     InProgress,
+    /// A dependency did not complete, so this step cannot start.
+    Blocked,
+    /// Waiting for the user to approve an action the step needs.
+    AwaitingApproval,
     Completed,
     Failed,
+    Cancelled,
 }
 
 impl StepStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             StepStatus::Pending => "pending",
+            StepStatus::Ready => "ready",
             StepStatus::InProgress => "in_progress",
+            StepStatus::Blocked => "blocked",
+            StepStatus::AwaitingApproval => "awaiting_approval",
             StepStatus::Completed => "completed",
             StepStatus::Failed => "failed",
+            StepStatus::Cancelled => "cancelled",
         }
     }
 
     pub fn checkbox(self) -> &'static str {
         match self {
-            StepStatus::Pending => "[ ]",
+            StepStatus::Pending | StepStatus::Ready => "[ ]",
             StepStatus::InProgress => "[~]",
+            StepStatus::Blocked => "[–]",
+            StepStatus::AwaitingApproval => "[?]",
             StepStatus::Completed => "[x]",
             StepStatus::Failed => "[!]",
+            StepStatus::Cancelled => "[-]",
         }
+    }
+
+    /// Whether no further work will happen for this step.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            StepStatus::Completed | StepStatus::Failed | StepStatus::Cancelled
+        )
+    }
+
+    /// Whether the step is occupying an agent right now.
+    pub fn is_active(self) -> bool {
+        matches!(self, StepStatus::InProgress | StepStatus::AwaitingApproval)
     }
 
     pub fn parse(raw: &str) -> Option<StepStatus> {
         match raw.trim().to_lowercase().replace('-', "_").as_str() {
             "pending" | "todo" | "not_started" => Some(StepStatus::Pending),
+            "ready" | "runnable" => Some(StepStatus::Ready),
             "in_progress" | "active" | "running" | "doing" => Some(StepStatus::InProgress),
+            "blocked" | "waiting" => Some(StepStatus::Blocked),
+            "awaiting_approval" | "approval" | "needs_approval" => {
+                Some(StepStatus::AwaitingApproval)
+            }
             "completed" | "complete" | "done" | "finished" => Some(StepStatus::Completed),
-            "failed" | "error" | "blocked" => Some(StepStatus::Failed),
+            "failed" | "error" => Some(StepStatus::Failed),
+            "cancelled" | "canceled" | "aborted" => Some(StepStatus::Cancelled),
             _ => None,
         }
     }
 }
 
-/// One step of a plan.
+fn default_status() -> StepStatus {
+    StepStatus::Pending
+}
+
+fn default_priority() -> u8 {
+    2
+}
+
+fn default_max_attempts() -> u32 {
+    2
+}
+
+fn is_default_priority(value: &u8) -> bool {
+    *value == default_priority()
+}
+
+fn is_default_max_attempts(value: &u32) -> bool {
+    *value == default_max_attempts()
+}
+
+/// One step of a plan: a task in the execution graph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanStep {
     pub title: String,
@@ -52,10 +106,75 @@ pub struct PlanStep {
     pub status: StepStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Stable task id (`t1`, `t2`, …). Assigned on demand.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// Longer description of what the step must accomplish.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// 1 (highest) to 3 (lowest). Drives scheduling order among ready steps.
+    #[serde(
+        default = "default_priority",
+        skip_serializing_if = "is_default_priority"
+    )]
+    pub priority: u8,
+    /// Subagent role assigned to the step, when orchestrated.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    /// Files the step is expected to touch, for conflict detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Checks that must pass before the step counts as complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification: Vec<String>,
+    /// Short result summary recorded when the step ends.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub result: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempts: u32,
+    #[serde(
+        default = "default_max_attempts",
+        skip_serializing_if = "is_default_max_attempts"
+    )]
+    pub max_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
 }
 
-fn default_status() -> StepStatus {
-    StepStatus::Pending
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+impl Default for PlanStep {
+    fn default() -> Self {
+        PlanStep {
+            title: String::new(),
+            status: StepStatus::Pending,
+            note: String::new(),
+            id: String::new(),
+            description: String::new(),
+            priority: default_priority(),
+            agent: String::new(),
+            files: Vec::new(),
+            verification: Vec::new(),
+            result: String::new(),
+            attempts: 0,
+            max_attempts: default_max_attempts(),
+            started_at: None,
+            ended_at: None,
+        }
+    }
+}
+
+impl PlanStep {
+    pub fn new(title: impl Into<String>) -> PlanStep {
+        PlanStep {
+            title: title.into(),
+            ..PlanStep::default()
+        }
+    }
 }
 
 /// A dependency between plan steps: `from` depends on `to` (both zero-based).
@@ -73,22 +192,34 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<PlanDependency>,
     pub updated_at: String,
+    /// Workflow this plan came from, when it was generated by one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workflow: String,
 }
 
 impl Plan {
     pub fn new(goal: impl Into<String>, steps: Vec<PlanStep>) -> Plan {
-        Plan {
+        let mut plan = Plan {
             goal: goal.into(),
             steps,
             dependencies: Vec::new(),
             updated_at: crate::util::timestamp_iso(),
-        }
+            workflow: String::new(),
+        };
+        plan.ensure_ids();
+        plan
     }
 
-    /// Whether a step is blocked: pending with an unmet dependency.
+    /// Whether a step is blocked: not started, with an unmet dependency.
     pub fn is_blocked(&self, index: usize) -> bool {
-        if self.steps.get(index).map(|s| s.status) != Some(StepStatus::Pending) {
+        if !matches!(
+            self.steps.get(index).map(|s| s.status),
+            Some(StepStatus::Pending) | Some(StepStatus::Ready) | Some(StepStatus::Blocked)
+        ) {
             return false;
+        }
+        if self.steps.get(index).map(|s| s.status) == Some(StepStatus::Blocked) {
+            return true;
         }
         self.dependencies
             .iter()
@@ -99,6 +230,30 @@ impl Plan {
                     .map(|step| step.status != StepStatus::Completed)
                     .unwrap_or(true)
             })
+    }
+
+    /// Whether a step can start now: pending, dependencies completed, and not
+    /// explicitly cancelled or awaiting approval.
+    pub fn is_ready(&self, index: usize) -> bool {
+        matches!(
+            self.steps.get(index).map(|s| s.status),
+            Some(StepStatus::Pending) | Some(StepStatus::Ready)
+        ) && !self.is_blocked(index)
+    }
+
+    /// The effective status: `blocked` is derived from dependencies unless the
+    /// step was explicitly marked blocked.
+    pub fn effective_status(&self, index: usize) -> StepStatus {
+        let Some(step) = self.steps.get(index) else {
+            return StepStatus::Pending;
+        };
+        if self.is_blocked(index) {
+            return StepStatus::Blocked;
+        }
+        if step.status == StepStatus::Pending && self.is_ready(index) {
+            return StepStatus::Ready;
+        }
+        step.status
     }
 
     /// Indices of blocked steps.
@@ -112,17 +267,231 @@ impl Plan {
         self.blocked_steps().len()
     }
 
-    /// The next step to work on: first in-progress, then first unblocked
-    /// pending step. `None` when the plan is finished or fully blocked.
+    /// Ready steps in scheduling order: highest priority first, then plan
+    /// order. `None` when nothing can start.
     pub fn next_step(&self) -> Option<usize> {
         self.steps
             .iter()
             .position(|s| s.status == StepStatus::InProgress)
             .or_else(|| {
-                (0..self.steps.len()).find(|index| {
-                    self.steps[*index].status == StepStatus::Pending && !self.is_blocked(*index)
-                })
+                self.steps
+                    .iter()
+                    .position(|s| s.status == StepStatus::AwaitingApproval)
             })
+            .or_else(|| self.next_ready())
+    }
+
+    /// The highest-priority step that can start now.
+    pub fn next_ready(&self) -> Option<usize> {
+        let mut best: Option<(u8, usize)> = None;
+        for index in 0..self.steps.len() {
+            if !self.is_ready(index) {
+                continue;
+            }
+            let priority = self.steps[index].priority.clamp(1, 3);
+            if best.map(|(p, _)| priority < p).unwrap_or(true) {
+                best = Some((priority, index));
+            }
+        }
+        best.map(|(_, index)| index)
+    }
+
+    /// Every step that can start now, in scheduling order.
+    pub fn ready_steps(&self) -> Vec<usize> {
+        let mut ready: Vec<usize> = (0..self.steps.len())
+            .filter(|index| self.is_ready(*index))
+            .collect();
+        ready.sort_by_key(|index| (self.steps[*index].priority.clamp(1, 3), *index));
+        ready
+    }
+
+    /// Assign stable ids to steps that do not have one yet.
+    pub fn ensure_ids(&mut self) {
+        for (index, step) in self.steps.iter_mut().enumerate() {
+            if step.id.trim().is_empty() {
+                step.id = format!("t{}", index + 1);
+            }
+        }
+    }
+
+    /// The step with the given id, `t<n>` alias, or 1-based position.
+    pub fn find_task(&self, id: &str) -> Option<usize> {
+        let id = id.trim();
+        if let Some(index) = self.steps.iter().position(|step| step.id == id) {
+            return Some(index);
+        }
+        if let Some(rest) = id.strip_prefix('t') {
+            if let Ok(n) = rest.parse::<usize>() {
+                if n >= 1 && n <= self.steps.len() {
+                    return Some(n - 1);
+                }
+            }
+        }
+        None
+    }
+
+    /// Mark a step as running under `agent` and count the attempt.
+    pub fn start(&mut self, index: usize, agent: &str) -> Result<(), String> {
+        let Some(step) = self.steps.get_mut(index) else {
+            return Err(format!("task {index} does not exist"));
+        };
+        if step.status == StepStatus::Cancelled {
+            return Err(format!("task {} was cancelled", step.id));
+        }
+        step.status = StepStatus::InProgress;
+        step.attempts += 1;
+        if !agent.is_empty() {
+            step.agent = agent.to_string();
+        }
+        step.started_at = Some(crate::util::timestamp_iso());
+        step.ended_at = None;
+        self.touch();
+        Ok(())
+    }
+
+    pub fn complete(&mut self, index: usize, result: &str) -> Result<(), String> {
+        let Some(step) = self.steps.get_mut(index) else {
+            return Err(format!("task {index} does not exist"));
+        };
+        step.status = StepStatus::Completed;
+        step.result = result.to_string();
+        step.ended_at = Some(crate::util::timestamp_iso());
+        self.touch();
+        Ok(())
+    }
+
+    /// Record a failure. A step with attempts left returns to `pending` so the
+    /// orchestrator can retry it; otherwise it becomes `failed`.
+    pub fn fail(&mut self, index: usize, result: &str) -> Result<bool, String> {
+        let Some(step) = self.steps.get_mut(index) else {
+            return Err(format!("task {index} does not exist"));
+        };
+        step.result = result.to_string();
+        step.ended_at = Some(crate::util::timestamp_iso());
+        let retry = step.attempts < step.max_attempts;
+        step.status = if retry {
+            StepStatus::Pending
+        } else {
+            StepStatus::Failed
+        };
+        if retry {
+            step.note = format!("attempt {} failed; retrying", step.attempts);
+        }
+        self.touch();
+        Ok(retry)
+    }
+
+    pub fn cancel(&mut self, index: usize) -> Result<(), String> {
+        let Some(step) = self.steps.get_mut(index) else {
+            return Err(format!("task {index} does not exist"));
+        };
+        if step.status == StepStatus::Completed {
+            return Err(format!("task {} already completed", step.id));
+        }
+        step.status = StepStatus::Cancelled;
+        step.ended_at = Some(crate::util::timestamp_iso());
+        self.touch();
+        Ok(())
+    }
+
+    /// Reset a step so it runs again. An explicit user retry grants one more
+    /// attempt even when the retry budget is exhausted.
+    pub fn retry(&mut self, index: usize) -> Result<(), String> {
+        let Some(step) = self.steps.get_mut(index) else {
+            return Err(format!("task {index} does not exist"));
+        };
+        if step.status == StepStatus::InProgress {
+            return Err(format!("task {} is running", step.id));
+        }
+        if step.attempts >= step.max_attempts {
+            step.max_attempts = step.attempts + 1;
+        }
+        step.status = StepStatus::Pending;
+        step.note = "retry requested".into();
+        step.ended_at = None;
+        self.touch();
+        Ok(())
+    }
+
+    /// Cancel every unfinished step.
+    pub fn cancel_all(&mut self) {
+        for step in self.steps.iter_mut() {
+            if !step.status.is_terminal() {
+                step.status = StepStatus::Cancelled;
+                step.ended_at = Some(crate::util::timestamp_iso());
+            }
+        }
+        self.touch();
+    }
+
+    /// Steps that can never run because a dependency failed or was cancelled.
+    /// They are isolated from the failure rather than marked failed.
+    pub fn isolate_failures(&mut self) -> Vec<usize> {
+        let mut isolated = Vec::new();
+        loop {
+            let mut changed = false;
+            for index in 0..self.steps.len() {
+                if !matches!(
+                    self.steps[index].status,
+                    StepStatus::Pending | StepStatus::Ready
+                ) {
+                    continue;
+                }
+                let blocked_by_terminal_failure = self
+                    .dependencies
+                    .iter()
+                    .filter(|dep| dep.from == index)
+                    .any(|dep| {
+                        self.steps
+                            .get(dep.to)
+                            .map(|s| s.status)
+                            .is_some_and(|status| {
+                                status == StepStatus::Failed || status == StepStatus::Cancelled
+                            })
+                    });
+                if blocked_by_terminal_failure {
+                    self.steps[index].status = StepStatus::Blocked;
+                    isolated.push(index);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if !isolated.is_empty() {
+            self.touch();
+        }
+        isolated
+    }
+
+    /// Recover a plan loaded after an interrupted run. Steps that were running
+    /// or waiting for approval go back to `pending` with a note, so they are
+    /// retried once and never left silently active. Returns the number of
+    /// steps that were interrupted.
+    pub fn recover_after_restart(&mut self) -> usize {
+        let mut recovered = 0;
+        for step in self.steps.iter_mut() {
+            if !step.status.is_active() {
+                continue;
+            }
+            let previous = step.status;
+            step.status = StepStatus::Pending;
+            step.note = format!(
+                "interrupted while {}; state restored after restart",
+                previous.as_str()
+            );
+            step.ended_at = None;
+            recovered += 1;
+        }
+        if recovered > 0 {
+            self.touch();
+        }
+        recovered
+    }
+
+    fn touch(&mut self) {
+        self.updated_at = crate::util::timestamp_iso();
     }
 
     pub fn counts(&self) -> (usize, usize, usize, usize) {
@@ -133,9 +502,9 @@ impl Plan {
         for step in &self.steps {
             match step.status {
                 StepStatus::Completed => done += 1,
-                StepStatus::InProgress => active += 1,
-                StepStatus::Failed => failed += 1,
-                StepStatus::Pending => pending += 1,
+                StepStatus::InProgress | StepStatus::AwaitingApproval => active += 1,
+                StepStatus::Failed | StepStatus::Cancelled => failed += 1,
+                StepStatus::Pending | StepStatus::Ready | StepStatus::Blocked => pending += 1,
             }
         }
         (done, active, failed, pending)
@@ -146,21 +515,36 @@ impl Plan {
     }
 
     pub fn has_failures(&self) -> bool {
-        self.steps.iter().any(|s| s.status == StepStatus::Failed)
+        self.steps
+            .iter()
+            .any(|s| matches!(s.status, StepStatus::Failed | StepStatus::Cancelled))
     }
 
     /// One-line progress summary for status bars.
     pub fn summary_line(&self) -> String {
         let (done, active, failed, pending) = self.counts();
+        let cancelled = self
+            .steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Cancelled)
+            .count();
+        let failed = failed.saturating_sub(cancelled);
         let mut parts = vec![format!("{done}/{} done", self.steps.len())];
         if active > 0 {
-            parts.push(format!("{active} in progress"));
+            parts.push(format!("{active} running"));
         }
         if failed > 0 {
             parts.push(format!("{failed} failed"));
         }
+        if cancelled > 0 {
+            parts.push(format!("{cancelled} cancelled"));
+        }
         if pending > 0 {
             parts.push(format!("{pending} pending"));
+        }
+        let ready = self.ready_steps().len();
+        if ready > 0 {
+            parts.push(format!("{ready} ready"));
         }
         let blocked = self.blocked_count();
         if blocked > 0 {
@@ -173,18 +557,30 @@ impl Plan {
     pub fn render(&self) -> String {
         let mut out = format!("Plan: {}\n", self.goal);
         for (i, step) in self.steps.iter().enumerate() {
-            let blocked = self.is_blocked(i);
-            let checkbox = if blocked {
-                "[–]"
+            let status = self.effective_status(i);
+            let blocked = status == StepStatus::Blocked;
+            let checkbox = status.checkbox();
+            let default_id = format!("t{}", i + 1);
+            let id = if step.id.is_empty() || step.id == default_id {
+                String::new()
             } else {
-                step.status.checkbox()
+                format!("{} ", step.id)
             };
-            out.push_str(&format!("  {} {}. {}", checkbox, i + 1, step.title));
+            out.push_str(&format!("  {} {}{}. {}", checkbox, id, i + 1, step.title));
+            if !step.agent.is_empty() {
+                out.push_str(&format!(" [{}]", step.agent));
+            }
             if !step.note.is_empty() {
                 out.push_str(&format!(" — {}", step.note));
             }
             if step.status == StepStatus::InProgress {
                 out.push_str(" (in progress)");
+            }
+            if status == StepStatus::Ready {
+                out.push_str(" (ready)");
+            }
+            if !step.files.is_empty() {
+                out.push_str(&format!(" — files: {}", step.files.join(", ")));
             }
             if blocked {
                 let deps = self
@@ -242,28 +638,70 @@ impl Plan {
         if steps.is_empty() {
             return Err("update_plan: a plan needs at least one step".into());
         }
-        let mut parsed = Vec::new();
+        let mut parsed: Vec<PlanStep> = Vec::new();
         let mut dependencies = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let (title, status_raw, note) = match step {
-                Value::String(s) => (s.clone(), None, String::new()),
+            let mut parsed_step = match step {
+                Value::String(s) => PlanStep::new(s.clone()),
                 Value::Object(obj) => {
                     let title = obj
                         .get("title")
                         .or_else(|| obj.get("step"))
+                        .or_else(|| obj.get("objective"))
                         .or_else(|| obj.get("description"))
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
-                    let status = obj
-                        .get("status")
+                    let mut step = PlanStep::new(title);
+                    step.description = obj
+                        .get("description")
                         .and_then(Value::as_str)
-                        .map(|s| s.to_string());
-                    let note = obj
+                        .unwrap_or_default()
+                        .to_string();
+                    step.note = obj
                         .get("note")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_string();
+                    step.id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(priority) = obj
+                        .get("priority")
+                        .and_then(Value::as_u64)
+                        .map(|p| p.clamp(1, 3) as u8)
+                    {
+                        step.priority = priority;
+                    } else if let Some(priority) = obj.get("priority").and_then(Value::as_str) {
+                        step.priority = match priority.trim().to_lowercase().as_str() {
+                            "high" | "p1" | "critical" => 1,
+                            "low" | "p3" => 3,
+                            _ => 2,
+                        };
+                    }
+                    step.agent = obj
+                        .get("agent")
+                        .or_else(|| obj.get("role"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    step.files = string_list(obj.get("files"));
+                    step.verification = string_list(obj.get("verification"));
+                    step.result = obj
+                        .get("result")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    if let Some(n) = obj.get("max_attempts").and_then(Value::as_u64) {
+                        step.max_attempts = (n as u32).clamp(1, 10);
+                    }
+                    if let Some(raw) = obj.get("status").and_then(Value::as_str) {
+                        step.status = StepStatus::parse(raw).ok_or_else(|| {
+                            format!("update_plan: unknown status `{raw}` for step {}", i + 1)
+                        })?;
+                    }
                     for dep in parse_depends_on(obj.get("depends_on")) {
                         if dep == 0 {
                             return Err(format!(
@@ -286,30 +724,43 @@ impl Plan {
                             to: dep - 1,
                         });
                     }
-                    (title, status, note)
+                    step
                 }
-                _ => (String::new(), None, String::new()),
+                _ => PlanStep::default(),
             };
-            if title.trim().is_empty() {
+            if parsed_step.title.trim().is_empty() {
                 return Err(format!("update_plan: step {} has no title", i + 1));
             }
-            let status = match status_raw {
-                Some(raw) => StepStatus::parse(&raw).ok_or_else(|| {
-                    format!("update_plan: unknown status `{raw}` for step {}", i + 1)
-                })?,
-                None => StepStatus::Pending,
-            };
-            parsed.push(PlanStep {
-                title: title.trim().to_string(),
-                status,
-                note,
-            });
+            parsed_step.title = parsed_step.title.trim().to_string();
+            parsed.push(parsed_step);
         }
         validate_dependencies(parsed.len(), &dependencies)?;
         self.steps = parsed;
+        self.ensure_ids();
         self.dependencies = dependencies;
         self.updated_at = crate::util::timestamp_iso();
         Ok(())
+    }
+}
+
+/// Read a string array field, accepting a single string too.
+fn string_list(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -439,11 +890,7 @@ fn json_candidates(text: &str) -> Vec<String> {
 
 fn step_from_value(value: &Value) -> Option<PlanStep> {
     match value {
-        Value::String(s) => Some(PlanStep {
-            title: s.trim().to_string(),
-            status: StepStatus::Pending,
-            note: String::new(),
-        }),
+        Value::String(s) => Some(PlanStep::new(s.trim())),
         Value::Object(obj) => {
             let title = obj
                 .get("title")
@@ -465,11 +912,23 @@ fn step_from_value(value: &Value) -> Option<PlanStep> {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            Some(PlanStep {
-                title,
-                status,
-                note,
-            })
+            let mut step = PlanStep::new(title);
+            step.status = status;
+            step.note = note;
+            step.description = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            step.agent = obj
+                .get("agent")
+                .or_else(|| obj.get("role"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            step.files = string_list(obj.get("files"));
+            step.verification = string_list(obj.get("verification"));
+            Some(step)
         }
         _ => None,
     }
@@ -489,11 +948,9 @@ fn parse_list_steps(text: &str) -> Vec<PlanStep> {
         if title.trim().is_empty() {
             continue;
         }
-        steps.push(PlanStep {
-            title: title.trim().to_string(),
-            status,
-            note: String::new(),
-        });
+        let mut step = PlanStep::new(title.trim());
+        step.status = status;
+        steps.push(step);
     }
     steps
 }
@@ -545,7 +1002,7 @@ pub fn planning_system() -> String {
         "{\"steps\": [{\"title\": \"...\", \"status\": \"pending\", \"depends_on\": [1]}], \"notes\": \"optional\"}\n\n",
     );
     out.push_str(
-        "Valid statuses: pending, in_progress, completed, failed. Use pending for new plans.\n",
+        "Valid statuses: pending, ready, in_progress, blocked, awaiting_approval, completed, failed, cancelled. Use pending for new plans.\n",
     );
     out
 }
@@ -592,6 +1049,7 @@ mod tests {
                 title: "step one".into(),
                 status: StepStatus::Pending,
                 note: String::new(),
+                ..Default::default()
             }],
         );
         plan.update_from_input(&json!({
@@ -633,21 +1091,25 @@ mod tests {
                     title: "inspect".into(),
                     status: StepStatus::Completed,
                     note: String::new(),
+                    ..Default::default()
                 },
                 PlanStep {
                     title: "implement".into(),
                     status: StepStatus::InProgress,
                     note: String::new(),
+                    ..Default::default()
                 },
                 PlanStep {
                     title: "verify".into(),
                     status: StepStatus::Pending,
                     note: String::new(),
+                    ..Default::default()
                 },
                 PlanStep {
                     title: "report".into(),
                     status: StepStatus::Pending,
                     note: String::new(),
+                    ..Default::default()
                 },
             ],
         );
@@ -703,6 +1165,7 @@ mod tests {
                 title: "a".into(),
                 status: StepStatus::InProgress,
                 note: "n".into(),
+                ..Default::default()
             }],
         );
         let parsed = Plan::from_json(&plan.to_json()).unwrap();

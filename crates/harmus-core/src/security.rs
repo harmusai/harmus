@@ -15,6 +15,8 @@ pub enum ApprovalReason {
     Destructive,
     /// The command changes shared state (commit, push, merge, tag).
     SideEffect,
+    /// The autonomy level requires approval for this class of action.
+    Autonomy,
 }
 
 impl ApprovalReason {
@@ -23,8 +25,106 @@ impl ApprovalReason {
             ApprovalReason::ConfirmBash => "confirmBash",
             ApprovalReason::Destructive => "destructive",
             ApprovalReason::SideEffect => "side_effect",
+            ApprovalReason::Autonomy => "autonomy",
         }
     }
+}
+
+/// How much the agent may do without asking.
+///
+/// - `Assisted`: every mutating tool and shell command needs approval.
+/// - `Supervised`: normal work runs; destructive and publishing actions need
+///   approval. This is the default.
+/// - `Trusted`: work runs within the configured permissions; publishing
+///   actions still need approval, and destructive commands need approval
+///   unless `security.allowDestructive` is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutonomyLevel {
+    Assisted,
+    /// Normal work runs; destructive and publishing actions need approval.
+    #[default]
+    Supervised,
+    Trusted,
+}
+
+impl AutonomyLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AutonomyLevel::Assisted => "assisted",
+            AutonomyLevel::Supervised => "supervised",
+            AutonomyLevel::Trusted => "trusted",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<AutonomyLevel> {
+        match raw.trim().to_lowercase().as_str() {
+            "assisted" | "1" | "level1" | "cautious" => Some(AutonomyLevel::Assisted),
+            "supervised" | "2" | "level2" | "default" => Some(AutonomyLevel::Supervised),
+            "trusted" | "3" | "level3" => Some(AutonomyLevel::Trusted),
+            _ => None,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            AutonomyLevel::Assisted => {
+                "Level 1 (assisted): every mutating tool and shell command needs approval."
+            }
+            AutonomyLevel::Supervised => {
+                "Level 2 (supervised): normal work runs; destructive and publishing actions need approval."
+            }
+            AutonomyLevel::Trusted => {
+                "Level 3 (trusted): work runs within configured permissions; publishing always needs approval."
+            }
+        }
+    }
+}
+
+/// Tools that change the workspace or run commands.
+pub const MUTATING_TOOLS: &[&str] = &["write", "edit", "apply_patch", "bash"];
+
+/// Whether a tool changes state outside the conversation.
+pub fn is_mutating_tool(name: &str) -> bool {
+    MUTATING_TOOLS.contains(&name)
+}
+
+/// Decide whether a tool call needs approval under the current autonomy level.
+/// Returns `None` when the call may run.
+pub fn tool_approval(config: &Config, call: &crate::types::ToolCall) -> Option<ApprovalRequest> {
+    if call.name == "bash" {
+        let command = call
+            .input
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if let Some(request) = bash_approval(config, command) {
+            return Some(request);
+        }
+    }
+    if config.autonomy == AutonomyLevel::Assisted && is_mutating_tool(&call.name) {
+        let detail = match call.name.as_str() {
+            "bash" => call
+                .input
+                .get("command")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            _ => crate::tools::input_preview(&call.name, &call.input),
+        };
+        return Some(ApprovalRequest {
+            command: format!("{} {}", call.name, detail).trim().to_string(),
+            reason: ApprovalReason::Autonomy,
+            detail: "autonomy level `assisted` requires approval for every change".into(),
+        });
+    }
+    None
+}
+
+/// Actions that publish or rewrite shared history. They always need approval,
+/// at every autonomy level.
+pub fn publish_reason(command: &str) -> Option<&'static str> {
+    side_effect_reason(command)
 }
 
 /// A command the user must approve before it runs.
@@ -38,10 +138,18 @@ pub struct ApprovalRequest {
 
 /// Decide whether a bash command needs approval under the current policy.
 ///
-/// Destructive commands always need approval unless the user explicitly
-/// allowed them (`security.allowDestructive`). With `confirmBash`, every
-/// command needs approval.
+/// Publishing actions always need approval. Destructive commands need
+/// approval unless the user explicitly allowed them
+/// (`security.allowDestructive`). With `confirmBash`, or at the `assisted`
+/// autonomy level, every command needs approval.
 pub fn bash_approval(config: &Config, command: &str) -> Option<ApprovalRequest> {
+    if let Some(reason) = side_effect_reason(command) {
+        return Some(ApprovalRequest {
+            command: command.to_string(),
+            reason: ApprovalReason::SideEffect,
+            detail: reason.to_string(),
+        });
+    }
     if let Some(reason) = destructive_reason(command) {
         if !config.allow_destructive {
             return Some(ApprovalRequest {
@@ -51,18 +159,19 @@ pub fn bash_approval(config: &Config, command: &str) -> Option<ApprovalRequest> 
             });
         }
     }
-    if let Some(reason) = side_effect_reason(command) {
+    if config.confirm_bash || config.autonomy == AutonomyLevel::Assisted {
         return Some(ApprovalRequest {
             command: command.to_string(),
-            reason: ApprovalReason::SideEffect,
-            detail: reason.to_string(),
-        });
-    }
-    if config.confirm_bash {
-        return Some(ApprovalRequest {
-            command: command.to_string(),
-            reason: ApprovalReason::ConfirmBash,
-            detail: "confirmBash is enabled".to_string(),
+            reason: if config.confirm_bash {
+                ApprovalReason::ConfirmBash
+            } else {
+                ApprovalReason::Autonomy
+            },
+            detail: if config.confirm_bash {
+                "confirmBash is enabled".to_string()
+            } else {
+                "autonomy level `assisted` requires approval for every command".to_string()
+            },
         });
     }
     None

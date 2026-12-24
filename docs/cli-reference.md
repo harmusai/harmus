@@ -26,6 +26,13 @@ harmus [command] [flags] [args]
 | `review [--staged] [--focus text] [paths…]` | review changes without modifying files; exits 1 on high-severity findings |
 | `checkpoint [list\|restore] [--session id] [--force]` | inspect or restore agent-generated changes |
 | `map [--json]` | repository overview: languages, build, tests, entry points |
+| `index [--refresh] [--json]` | build or refresh the incremental repository index |
+| `tasks [list\|show\|cancel\|retry] [--session id]` | inspect or change a session's task graph |
+| `workflows [list\|show\|run]` | reusable engineering workflows |
+| `skills [list\|show\|validate\|approve\|disable\|enable]` | project and global skills |
+| `memory [list\|search\|add\|forget\|prune]` | durable project memory |
+| `agents [--json]` | specialized subagent roles and delegation settings |
+| `autonomy [--json]` | the active autonomy level and approval policy |
 | `doctor` | environment report + offline self-test |
 | `version`, `help` | the obvious |
 
@@ -87,6 +94,85 @@ Restoration never runs destructive Git commands and never touches a file
 Harmus did not record. User changes are left untouched when they conflict.
 Checkpoints can be disabled with `"checkpoints": false`.
 
+## Tasks
+
+`harmus tasks` reads the task graph persisted in a session transcript. With no
+`--session`, it uses the most recent session that has one.
+
+```sh
+harmus tasks                          # steps, status, assignments, summary
+harmus tasks show t2 --session 20261224-abc
+harmus tasks cancel t2                # cancel one task
+harmus tasks cancel                   # cancel the whole graph
+harmus tasks retry t2                 # reset a failed task and grant an attempt
+```
+
+`cancel` and `retry` append the updated plan to the transcript, so the next
+resume and the TUI see the same state. `--json` emits the plan object.
+Cancelling a task blocks its dependents and leaves unrelated tasks alone.
+
+## Workflows
+
+```sh
+harmus workflows                      # name, step count, description
+harmus workflows show bug-investigation
+harmus workflows run feature-development "add --dry-run" --yes
+```
+
+`run` requires approval unless `workflows.requireApproval` is false; `--yes`
+grants it for one run. A workflow that writes files also needs
+`subagents.enabled` and `subagents.allowImplementation`. The exit code is 1
+when a task failed or a conflict was detected. `--json` emits task and
+workflow events plus the final report. See [orchestration.md](orchestration.md).
+
+## Skills
+
+```sh
+harmus skills                    # name, status, scope, description
+harmus skills validate           # diagnostics; exit 1 on errors
+harmus skills show rust-development
+harmus skills approve my-skill   # activate a proposed skill
+harmus skills disable my-skill
+```
+
+`validate` prints errors and warnings per skill. See [skills.md](skills.md).
+
+## Memory
+
+```sh
+harmus memory                              # all entries with ids and sources
+harmus memory search "cargo test"          # scored matches
+harmus memory add "..." --kind convention --scope project
+harmus memory forget m-18f42d6604d9
+harmus memory prune                        # drop expired, unpinned entries
+```
+
+Kinds: `architecture`, `module`, `dependency`, `convention`, `command`,
+`decision`, `issue`, `solution`, `note`. Scopes: `project`, `global`.
+Credential-shaped text is refused. See [memory.md](memory.md).
+
+## Agents and autonomy
+
+```sh
+harmus agents          # roles, modes, delegation limits
+harmus autonomy        # level, destructive policy, publishing rule
+```
+
+Delegation is off by default. `subagents.enabled` turns it on;
+`subagents.allowImplementation` additionally allows the roles that write.
+See [autonomy.md](autonomy.md) for the approval model.
+
+## Index
+
+```sh
+harmus index                 # incremental refresh, summary
+harmus index --refresh       # rebuild from scratch
+harmus index --json          # stats, files, edges, entry points, modules
+```
+
+The index is cached under `.harmus/` and reused by impact analysis and the
+`project` tool. Unchanged files are not re-parsed.
+
 ## Doctor
 
 ```
@@ -97,8 +183,8 @@ harmus doctor --network
 `doctor` checks Bun and both Rust binaries (including their versions), whether
 stdin and stdout are TTYs, `TERM`, workspace and agent-directory writability,
 the resolved model and provider key presence, detected verification commands,
-Git status, context files, tools, plugins, and an offline mock agent and
-planning run. It never prints secret values. `--network` sends one short
+Git status, context files, skills, memory, the repository index, the autonomy
+level, tools, plugins, and an offline mock agent and planning run. It never prints secret values. `--network` sends one short
 request to the active model and reports latency or the provider's error.
 
 The exit code is 1 when a required check fails. A missing TUI or a non-TTY
@@ -164,7 +250,12 @@ approval in hosts that support it.
 
 `routing` is optional. Any unset role uses the session or default model, so a
 single-model configuration stays valid. `turnTimeout` is per turn; `0` disables
-the deadline. Subagents are experimental and disabled by default.
+the deadline.
+
+`autonomy` is `assisted`, `supervised` (default), or `trusted`;
+`security.autonomy` is accepted as well and takes precedence. Subagents and
+workflows that write files are disabled by default. See
+[autonomy.md](autonomy.md), [skills.md](skills.md), and [memory.md](memory.md).
 
 ## harmus-core (the Rust engine, standalone)
 
@@ -176,6 +267,13 @@ harmus-core verify [--cwd dir]
 harmus-core review [--staged] [--focus text] [paths...]
 harmus-core checkpoint [list|restore] [--session id] [--force]
 harmus-core map [--json]
+harmus-core index [--refresh] [--json] [--cwd dir]
+harmus-core tasks [list|show|cancel|retry] [--session id] [--cwd dir]
+harmus-core workflows [list|show|run <name> <goal>] [--yes] [--json]
+harmus-core skills [list|show|validate|approve|disable|enable] [--json]
+harmus-core memory [list|search|add|forget|prune] [--json]
+harmus-core agents [--json]
+harmus-core autonomy [--json]
 harmus-core git [status|diff|summary] [--cwd dir]
 harmus-core models [--provider id]
 harmus-core tools

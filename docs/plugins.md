@@ -169,9 +169,16 @@ type CoreEvent =
 	| { type: "turn_start"; turn: number }
 	| { type: "text_delta"; text: string }
 	| { type: "tool_start"; name: string; input: Record<string, unknown> }
-	| { type: "tool_end"; name: string; output: string; error: boolean }
+	| { type: "tool_end"; name: string; output: string; error: boolean; durationMs?: number }
 	| { type: "turn_end"; turn: number }
-	| { type: "usage"; usage: { input_tokens: number; output_tokens: number } };
+	| { type: "usage"; usage: { input_tokens: number; output_tokens: number } }
+	| { type: "plan"; plan: unknown }
+	| { type: "compaction"; removed: number; kept: number; beforeTokens: number; afterTokens: number }
+	| { type: "verification"; ok: boolean; skipped: boolean; summary: string }
+	| { type: "subagent"; role: string; status: string; summary: string }
+	| { type: "task"; id: string; title: string; agent: string; status: string; summary: string }
+	| { type: "workflow"; name: string; status: string; summary: string }
+	| { type: "notice"; text: string };
 ```
 
 Use them for logging, dashboards, policy, cost tracking — hook failures

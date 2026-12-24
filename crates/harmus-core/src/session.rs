@@ -109,6 +109,8 @@ pub struct Session {
     checkpoint_error: Mutex<Option<String>>,
     /// Whether file snapshots are recorded (from `checkpoints` config).
     checkpoints: AtomicBool,
+    /// Interrupted task steps recovered when the session was resumed.
+    recovered_tasks: AtomicUsize,
     pub created_at: String,
 }
 
@@ -173,6 +175,7 @@ impl Session {
             current_task: Mutex::new(None),
             checkpoint_error: Mutex::new(None),
             checkpoints: AtomicBool::new(true),
+            recovered_tasks: AtomicUsize::new(0),
             created_at,
         }
     }
@@ -230,12 +233,15 @@ impl Session {
             ),
             checkpoint_error: Mutex::new(None),
             checkpoints: AtomicBool::new(true),
+            recovered_tasks: AtomicUsize::new(0),
             created_at: transcript.created_at.clone(),
         };
+        let recovered = session.recover_interrupted_plan();
         session.append_record(&serde_json::json!({
             "type": "resumed",
             "at": crate::util::timestamp_iso(),
             "version": crate::VERSION,
+            "recoveredTasks": recovered,
         }));
         Ok(session)
     }
@@ -298,6 +304,37 @@ impl Session {
             "at": crate::util::timestamp_iso(),
         }));
         *self.plan.lock().unwrap() = Some(plan);
+    }
+
+    /// Number of task steps recovered from an interrupted run.
+    pub fn recovered_tasks(&self) -> usize {
+        self.recovered_tasks.load(Ordering::Relaxed)
+    }
+
+    /// Mark steps that were running when the process stopped as pending, so
+    /// they can be retried, and record how many were recovered. A step that
+    /// was waiting for approval is also returned to pending: the approval it
+    /// needed is no longer valid after a restart.
+    pub fn recover_interrupted_plan(&self) -> usize {
+        let recovered = {
+            let mut guard = self.plan.lock().unwrap();
+            match guard.as_mut() {
+                Some(plan) => plan.recover_after_restart(),
+                None => 0,
+            }
+        };
+        if recovered > 0 {
+            self.recovered_tasks.store(recovered, Ordering::Relaxed);
+            let snapshot = self.plan.lock().unwrap().clone();
+            if let Some(plan) = snapshot {
+                self.append_record(&serde_json::json!({
+                    "type": "plan",
+                    "plan": plan.to_json(),
+                    "at": crate::util::timestamp_iso(),
+                }));
+            }
+        }
+        recovered
     }
 
     /// Apply a plan update from the `update_plan` tool.
@@ -1157,6 +1194,39 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_steps_are_recovered_on_resume() {
+        use crate::plan::{Plan, PlanStep, StepStatus};
+        let root = root();
+        let s = Session::new(
+            root.clone(),
+            root.clone(),
+            "mock/echo".into(),
+            vec![],
+            "sys".into(),
+        );
+        let mut plan = Plan::new("goal", vec![PlanStep::new("a"), PlanStep::new("b")]);
+        plan.start(0, "research").unwrap();
+        s.set_plan(plan);
+        let path = s.path.clone();
+        drop(s);
+
+        let resumed = Session::resume(
+            &path,
+            root.clone(),
+            root.clone(),
+            vec![],
+            "sys".into(),
+            Some("mock/echo".into()),
+        )
+        .unwrap();
+        assert_eq!(resumed.recovered_tasks(), 1);
+        let plan = resumed.plan().unwrap();
+        assert_eq!(plan.steps[0].status, StepStatus::Pending);
+        assert!(plan.steps[0].note.contains("interrupted"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn plan_and_name_are_persisted() {
         let root = root();
         let s = Session::new(
@@ -1174,6 +1244,7 @@ mod tests {
                 title: "read".into(),
                 status: crate::plan::StepStatus::Pending,
                 note: String::new(),
+                ..Default::default()
             }],
         ));
         s.set_task_summary("parser refactor in progress");

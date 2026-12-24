@@ -67,6 +67,20 @@ pub enum AgentEvent {
         status: String,
         summary: String,
     },
+    /// A task in the orchestrated task graph changed state.
+    Task {
+        id: String,
+        title: String,
+        agent: String,
+        status: String,
+        summary: String,
+    },
+    /// A workflow started, progressed, or finished.
+    Workflow {
+        name: String,
+        status: String,
+        summary: String,
+    },
     Notice {
         text: String,
     },
@@ -119,6 +133,25 @@ impl AgentEvent {
                 status,
                 summary,
             } => json!({ "type": "subagent", "role": role, "status": status, "summary": summary }),
+            AgentEvent::Task {
+                id,
+                title,
+                agent,
+                status,
+                summary,
+            } => json!({
+                "type": "task",
+                "id": id,
+                "title": title,
+                "agent": agent,
+                "status": status,
+                "summary": summary,
+            }),
+            AgentEvent::Workflow {
+                name,
+                status,
+                summary,
+            } => json!({ "type": "workflow", "name": name, "status": status, "summary": summary }),
             AgentEvent::Notice { text } => json!({ "type": "notice", "text": text }),
         }
     }
@@ -596,7 +629,7 @@ fn run_loop(
             // A declined command never starts, so the UI must not announce it
             // as running. Approval comes before ToolStart for the same reason.
             let mut duration_ms = 0;
-            let mut result = if let Some(request) = bash_approval(config, call) {
+            let mut result = if let Some(request) = crate::security::tool_approval(config, call) {
                 let approved = hooks
                     .approve
                     .as_ref()
@@ -740,18 +773,6 @@ fn run_loop(
     }
 }
 
-fn bash_approval(config: &Config, call: &ToolCall) -> Option<ApprovalRequest> {
-    if call.name != "bash" {
-        return None;
-    }
-    let command = call
-        .input
-        .get("command")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    crate::security::bash_approval(config, command)
-}
-
 /// The experimental `delegate` tool spec, offered only when subagents are
 /// enabled.
 fn delegate_spec() -> ToolSpec {
@@ -763,8 +784,8 @@ fn delegate_spec() -> ToolSpec {
             "properties": {
                 "role": {
                     "type": "string",
-                    "enum": ["research", "review", "implementation"],
-                    "description": "Subagent role"
+                    "enum": ["research", "planning", "coding", "testing", "review", "debugging"],
+                    "description": "Subagent role. research/planning/review are read-only; coding/testing/debugging modify files and require subagents.allowImplementation."
                 },
                 "task": prop_str("A concrete, self-contained task with the context needed to finish it")
             },
@@ -797,9 +818,9 @@ fn handle_delegate(
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let Some(role) = crate::subagent::SubagentRole::parse(role_raw) else {
+    let Some(role) = crate::subagent::AgentRole::parse(role_raw) else {
         return ToolResult::err(format!(
-            "delegate: unknown role `{role_raw}` (research, review, implementation)"
+            "delegate: unknown role `{role_raw}` (research, planning, coding, testing, review, debugging)"
         ));
     };
     let task = call
@@ -816,9 +837,7 @@ fn handle_delegate(
             config.subagents.max_delegations
         ));
     }
-    if role == crate::subagent::SubagentRole::Implementation
-        && !config.subagents.allow_implementation
-    {
+    if role == crate::subagent::AgentRole::Coding && !config.subagents.allow_implementation {
         return ToolResult::err(
             "delegate: implementation subagents are disabled (set subagents.allowImplementation to enable them)",
         );
@@ -833,15 +852,23 @@ fn handle_delegate(
     let limits = crate::subagent::SubagentLimits {
         max_steps: config.subagents.max_steps,
         allow_implementation: config.subagents.allow_implementation,
+        max_tool_calls: config.subagents.max_tool_calls,
+        timeout_secs: config.subagents.timeout_secs,
+        max_output_tokens: config.subagents.token_budget,
     };
     let routed = match role {
-        crate::subagent::SubagentRole::Review => {
+        crate::subagent::AgentRole::Planning => {
+            config.resolve_task_model(TaskKind::Planning, None).ok()
+        }
+        crate::subagent::AgentRole::Review => {
             config.resolve_task_model(TaskKind::Review, None).ok()
         }
-        crate::subagent::SubagentRole::Implementation => config
+        crate::subagent::AgentRole::Coding
+        | crate::subagent::AgentRole::Testing
+        | crate::subagent::AgentRole::Debugging => config
             .resolve_task_model(TaskKind::Implementation, None)
             .ok(),
-        crate::subagent::SubagentRole::Research => None,
+        crate::subagent::AgentRole::Research => None,
     };
     let routed_provider = routed.map(|resolved| provider_for(&resolved));
     let active_provider: &dyn crate::providers::Provider = routed_provider
@@ -1107,8 +1134,24 @@ fn verify_if_needed(
     if profile.verify_commands.is_empty() && profile.test_commands.is_empty() {
         return None;
     }
-    let report = crate::verify::run_verification(
-        &profile,
+    // Risk-based verification: documentation-only changes do not run the
+    // build. Paths are relative to the workspace root for classification.
+    let changed: Vec<String> = session
+        .changes()
+        .into_iter()
+        .map(|change| {
+            std::path::Path::new(&change.path)
+                .strip_prefix(&session.root)
+                .map(|path| path.to_string_lossy().to_string())
+                .unwrap_or(change.path)
+        })
+        .collect();
+    let plan = crate::verify::checks_for_paths(&profile, &changed);
+    if plan.is_empty() {
+        return None;
+    }
+    let report = crate::verify::run_check_plan(
+        &plan,
         &session.cwd,
         &session.cancel,
         std::time::Duration::from_secs(config.verify.timeout_secs.clamp(10, 86_400)),
@@ -1441,6 +1484,7 @@ mod tests {
                 title: "write the code".into(),
                 status: crate::plan::StepStatus::Pending,
                 note: String::new(),
+                ..Default::default()
             }],
         ));
         let provider = ScriptedProvider::new(vec![text_turn("done"), text_turn("done")]);
@@ -1926,6 +1970,7 @@ mod tests {
                 title: "step".into(),
                 status: crate::plan::StepStatus::InProgress,
                 note: String::new(),
+                ..Default::default()
             }],
         ));
         let system = effective_system(&session);

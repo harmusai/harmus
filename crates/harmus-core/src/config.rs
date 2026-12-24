@@ -111,13 +111,21 @@ impl RoutingSettings {
     }
 }
 
-/// Experimental subagent delegation policy.
+/// Subagent delegation policy. Conservative by default.
 #[derive(Debug, Clone)]
 pub struct SubagentSettings {
     pub enabled: bool,
     pub max_delegations: u32,
     pub max_steps: u32,
     pub allow_implementation: bool,
+    /// Maximum read-only subagents that may run at once.
+    pub max_parallel: u32,
+    /// Wall-clock cap for one subagent.
+    pub timeout_secs: u64,
+    /// Tool-call cap for one subagent.
+    pub max_tool_calls: u32,
+    /// Token cap for one subagent.
+    pub token_budget: u64,
 }
 
 impl Default for SubagentSettings {
@@ -127,6 +135,87 @@ impl Default for SubagentSettings {
             max_delegations: 2,
             max_steps: 12,
             allow_implementation: false,
+            max_parallel: 2,
+            timeout_secs: 300,
+            max_tool_calls: 40,
+            token_budget: 200_000,
+        }
+    }
+}
+
+/// Skills policy.
+#[derive(Debug, Clone)]
+pub struct SkillsSettings {
+    pub enabled: bool,
+    /// Inject a compact skill index into the system prompt.
+    pub inject_index: bool,
+    /// Allow the agent to propose new skills (written disabled for review).
+    pub allow_proposal: bool,
+}
+
+impl Default for SkillsSettings {
+    fn default() -> Self {
+        SkillsSettings {
+            enabled: true,
+            inject_index: true,
+            allow_proposal: true,
+        }
+    }
+}
+
+/// Project memory policy.
+#[derive(Debug, Clone)]
+pub struct MemorySettings {
+    pub enabled: bool,
+    /// Inject relevant entries into the system prompt.
+    pub inject: bool,
+    /// Maximum entries injected.
+    pub max_injected: usize,
+    /// Allow writes to the global store (`~/.harmus/memory.jsonl`).
+    pub allow_global: bool,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        MemorySettings {
+            enabled: true,
+            inject: true,
+            max_injected: 12,
+            allow_global: true,
+        }
+    }
+}
+
+/// Repository index policy.
+#[derive(Debug, Clone)]
+pub struct IndexSettings {
+    pub enabled: bool,
+    /// Maximum files indexed.
+    pub max_files: usize,
+}
+
+impl Default for IndexSettings {
+    fn default() -> Self {
+        IndexSettings {
+            enabled: true,
+            max_files: 5_000,
+        }
+    }
+}
+
+/// Workflow policy.
+#[derive(Debug, Clone)]
+pub struct WorkflowSettings {
+    pub enabled: bool,
+    /// Ask before a workflow starts.
+    pub require_approval: bool,
+}
+
+impl Default for WorkflowSettings {
+    fn default() -> Self {
+        WorkflowSettings {
+            enabled: true,
+            require_approval: true,
         }
     }
 }
@@ -164,8 +253,18 @@ pub struct Config {
     /// Per-task model routing (planning, implementation, review,
     /// summarization). Empty means one model for everything.
     pub routing: RoutingSettings,
-    /// Experimental subagent policy.
+    /// Subagent delegation policy.
     pub subagents: SubagentSettings,
+    /// Skills policy.
+    pub skills: SkillsSettings,
+    /// Project memory policy.
+    pub memory: MemorySettings,
+    /// Repository index policy.
+    pub index: IndexSettings,
+    /// Workflow policy.
+    pub workflows: WorkflowSettings,
+    /// How much runs without approval.
+    pub autonomy: crate::security::AutonomyLevel,
     /// Wall-clock cap for one user request (0 disables the deadline).
     pub turn_timeout_secs: u64,
     /// Snapshot files before Harmus changes them.
@@ -204,6 +303,11 @@ impl Default for Config {
             verify: VerifySettings::default(),
             routing: RoutingSettings::default(),
             subagents: SubagentSettings::default(),
+            skills: SkillsSettings::default(),
+            memory: MemorySettings::default(),
+            index: IndexSettings::default(),
+            workflows: WorkflowSettings::default(),
+            autonomy: crate::security::AutonomyLevel::default(),
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
             checkpoints: true,
             project_root: PathBuf::new(),
@@ -782,6 +886,64 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
         {
             cfg.subagents.allow_implementation = b;
         }
+        if let Some(n) = subagents.get("maxParallel").and_then(Value::as_u64) {
+            cfg.subagents.max_parallel = (n as u32).clamp(1, 8);
+        }
+        if let Some(n) = subagents.get("timeoutSecs").and_then(Value::as_u64) {
+            cfg.subagents.timeout_secs = n.clamp(10, 86_400);
+        }
+        if let Some(n) = subagents.get("maxToolCalls").and_then(Value::as_u64) {
+            cfg.subagents.max_tool_calls = (n as u32).clamp(1, 500);
+        }
+        if let Some(n) = subagents.get("tokenBudget").and_then(Value::as_u64) {
+            cfg.subagents.token_budget = n.clamp(1000, 10_000_000);
+        }
+    }
+    if let Some(autonomy) = obj.get("autonomy").and_then(Value::as_str) {
+        if let Some(level) = crate::security::AutonomyLevel::parse(autonomy) {
+            cfg.autonomy = level;
+        }
+    }
+    if let Some(skills) = obj.get("skills").and_then(Value::as_object) {
+        if let Some(b) = skills.get("enabled").and_then(Value::as_bool) {
+            cfg.skills.enabled = b;
+        }
+        if let Some(b) = skills.get("injectIndex").and_then(Value::as_bool) {
+            cfg.skills.inject_index = b;
+        }
+        if let Some(b) = skills.get("allowProposal").and_then(Value::as_bool) {
+            cfg.skills.allow_proposal = b;
+        }
+    }
+    if let Some(memory) = obj.get("memory").and_then(Value::as_object) {
+        if let Some(b) = memory.get("enabled").and_then(Value::as_bool) {
+            cfg.memory.enabled = b;
+        }
+        if let Some(b) = memory.get("inject").and_then(Value::as_bool) {
+            cfg.memory.inject = b;
+        }
+        if let Some(n) = memory.get("maxInjected").and_then(Value::as_u64) {
+            cfg.memory.max_injected = (n as usize).clamp(0, 100);
+        }
+        if let Some(b) = memory.get("allowGlobal").and_then(Value::as_bool) {
+            cfg.memory.allow_global = b;
+        }
+    }
+    if let Some(index) = obj.get("index").and_then(Value::as_object) {
+        if let Some(b) = index.get("enabled").and_then(Value::as_bool) {
+            cfg.index.enabled = b;
+        }
+        if let Some(n) = index.get("maxFiles").and_then(Value::as_u64) {
+            cfg.index.max_files = (n as usize).clamp(100, 200_000);
+        }
+    }
+    if let Some(workflows) = obj.get("workflows").and_then(Value::as_object) {
+        if let Some(b) = workflows.get("enabled").and_then(Value::as_bool) {
+            cfg.workflows.enabled = b;
+        }
+        if let Some(b) = workflows.get("requireApproval").and_then(Value::as_bool) {
+            cfg.workflows.require_approval = b;
+        }
     }
     if let Some(b) = obj.get("allowDestructive").and_then(Value::as_bool) {
         cfg.allow_destructive = b;
@@ -792,6 +954,11 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
     if let Some(security) = obj.get("security").and_then(Value::as_object) {
         if let Some(b) = security.get("allowDestructive").and_then(Value::as_bool) {
             cfg.allow_destructive = b;
+        }
+        if let Some(level) = security.get("autonomy").and_then(Value::as_str) {
+            if let Some(parsed) = crate::security::AutonomyLevel::parse(level) {
+                cfg.autonomy = parsed;
+            }
         }
     }
     if let Some(workspace) = obj.get("workspace").and_then(Value::as_object) {

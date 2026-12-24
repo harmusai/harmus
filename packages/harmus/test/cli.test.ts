@@ -174,6 +174,55 @@ describe("event rendering", () => {
         });
 });
 
+describe("task and workflow rendering", () => {
+        test("renders task state with the assigned agent", () => {
+                const rendered = renderEvent({
+                        type: "task",
+                        id: "t2",
+                        title: "Implement the flag",
+                        agent: "coding",
+                        status: "started",
+                        summary: "",
+                } as never);
+                expect(rendered).toContain("t2");
+                expect(rendered).toContain("coding");
+                expect(rendered).toContain("Implement the flag");
+        });
+
+        test("marks failed and conflicting tasks", () => {
+                const failed = renderEvent({
+                        type: "task",
+                        id: "t3",
+                        title: "Run tests",
+                        agent: "testing",
+                        status: "failed",
+                        summary: "cargo test failed",
+                } as never);
+                expect(failed).toContain("Run tests");
+                expect(failed).toContain("cargo test failed");
+                const conflict = renderEvent({
+                        type: "task",
+                        id: "t1,t2",
+                        title: "conflicting modifications",
+                        agent: "",
+                        status: "conflict",
+                        summary: "src/lib.rs",
+                } as never);
+                expect(conflict).toContain("src/lib.rs");
+        });
+
+        test("renders workflow progress", () => {
+                const rendered = renderEvent({
+                        type: "workflow",
+                        name: "feature-development",
+                        status: "finished",
+                        summary: "6 of 6 task(s) completed",
+                } as never);
+                expect(rendered).toContain("feature-development");
+                expect(rendered).toContain("6 of 6");
+        });
+});
+
 describe("plugin settings and runtime", () => {
 	test("disable hides a plugin unless explicitly included", async () => {
 		const dir = tempProject();

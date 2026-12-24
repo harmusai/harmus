@@ -2,11 +2,13 @@
 //! `models`, `tools`, `context`, `sessions`, `doctor`) and the stdio
 //! JSON-RPC server used by the TypeScript host (`rpc`).
 
+mod cli_extra;
+
 use harmus_core::agent::{provider_for, run_planning_turn, run_turn, AgentEvent, AgentHooks};
 use harmus_core::config::{instantiate, Config, ResolvedModel, TaskKind};
 use harmus_core::context::{load_context_files, render_context};
 use harmus_core::session::{Session, SessionSummary};
-use harmus_core::system::build_system_prompt;
+use harmus_core::system::build_system_prompt_for;
 use harmus_core::types::StreamEvent;
 use harmus_core::util::format_size;
 use serde_json::json;
@@ -44,6 +46,13 @@ fn run(args: Vec<String>) -> i32 {
         Some("review") => cmd_review(&args[1..]),
         Some("checkpoint") => cmd_checkpoint(&args[1..]),
         Some("map") => cmd_map(&args[1..]),
+        Some("index") => cli_extra::cmd_index(&args[1..]),
+        Some("skills") => cli_extra::cmd_skills(&args[1..]),
+        Some("memory") => cli_extra::cmd_memory(&args[1..]),
+        Some("tasks") => cli_extra::cmd_tasks(&args[1..]),
+        Some("workflows") => cli_extra::cmd_workflows(&args[1..]),
+        Some("agents") => cli_extra::cmd_agents(&args[1..]),
+        Some("autonomy") => cli_extra::cmd_autonomy(&args[1..]),
         Some("git") => cmd_git(&args[1..]),
         Some("models") => cmd_models(&args[1..]),
         Some("tools") => cmd_tools(),
@@ -72,6 +81,17 @@ USAGE:
   harmus-core checkpoint [list|restore] [--session <id>] [--force]
                                                    inspect or restore agent-generated changes
   harmus-core map [--json]                         repository overview and dependencies
+  harmus-core index [--refresh] [--json]           build or refresh the incremental repository index
+  harmus-core tasks [list|show|cancel|retry] [--session <id>]
+                                                   inspect or change a session's task graph
+  harmus-core workflows [list|show|run <name> <goal>] [--yes]
+                                                   run a reusable engineering workflow
+  harmus-core skills [list|show|validate|approve|disable|enable]
+                                                   inspect and manage project skills
+  harmus-core memory [list|search|add|forget|prune]
+                                                   inspect and manage project memory
+  harmus-core agents [--json]                      list specialized subagent roles
+  harmus-core autonomy [--json]                    show the autonomy level and approval policy
   harmus-core git [status|diff|summary] [--cwd]    inspect the repository (read-only)
   harmus-core models [--provider <id>]             list models (API + local)
   harmus-core tools                                list built-in tools
@@ -92,7 +112,7 @@ OPTIONS for ask:
     );
 }
 
-fn flag_value(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn flag_value(args: &[String], name: &str) -> Option<String> {
     let mut i = 0;
     while i + 1 < args.len() {
         if args[i] == name {
@@ -103,18 +123,18 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
     None
 }
 
-fn has_flag(args: &[String], name: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn cwd_arg(args: &[String]) -> PathBuf {
+pub(crate) fn cwd_arg(args: &[String]) -> PathBuf {
     flag_value(args, "--cwd")
         .map(PathBuf::from)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn positional(args: &[String], skip_flags: &[&str]) -> Vec<String> {
+pub(crate) fn positional(args: &[String], skip_flags: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -133,7 +153,7 @@ fn positional(args: &[String], skip_flags: &[&str]) -> Vec<String> {
     out
 }
 
-fn create_session(
+pub(crate) fn create_session(
     cwd: &Path,
     config: &Config,
     resolved: &ResolvedModel,
@@ -141,7 +161,8 @@ fn create_session(
 ) -> Arc<Session> {
     let context_files = load_context_files(cwd);
     let ignore_patterns = harmus_core::ignore::harmusignore_patterns(&config.project_root);
-    let system_prompt = build_system_prompt(cwd, &context_files, extra_tools, &ignore_patterns);
+    let system_prompt =
+        build_system_prompt_for(config, cwd, &context_files, extra_tools, &ignore_patterns);
     let session = Arc::new(Session::new(
         cwd.to_path_buf(),
         config.project_root.clone(),
@@ -154,7 +175,7 @@ fn create_session(
     session
 }
 
-fn approval_hook(
+pub(crate) fn approval_hook(
     auto_approve: bool,
 ) -> Box<dyn Fn(&harmus_core::security::ApprovalRequest) -> bool + Send> {
     Box::new(move |request| {
@@ -205,7 +226,8 @@ fn cmd_ask(args: &[String]) -> i32 {
         let model = flag_value(args, "--model");
         let context_files = load_context_files(&cwd);
         let ignore_patterns = harmus_core::ignore::harmusignore_patterns(&config.project_root);
-        let system_prompt = build_system_prompt(&cwd, &context_files, &[], &ignore_patterns);
+        let system_prompt =
+            build_system_prompt_for(&config, &cwd, &context_files, &[], &ignore_patterns);
         let session = match Session::resume(
             &summary.path,
             cwd.clone(),
@@ -453,7 +475,7 @@ fn cmd_plan(args: &[String]) -> i32 {
     }
 }
 
-fn print_event(event: &AgentEvent, json_mode: bool, suppress_text: bool) {
+pub(crate) fn print_event(event: &AgentEvent, json_mode: bool, suppress_text: bool) {
     if json_mode {
         if suppress_text && matches!(event, AgentEvent::TextDelta { .. }) {
             return;
@@ -510,6 +532,32 @@ fn print_event(event: &AgentEvent, json_mode: bool, suppress_text: bool) {
             status,
             summary,
         } => eprintln!("\n# subagent {role} {status}: {summary}"),
+        AgentEvent::Task {
+            id,
+            title,
+            agent,
+            status,
+            summary,
+        } => {
+            let agent = if agent.is_empty() {
+                "-"
+            } else {
+                agent.as_str()
+            };
+            eprintln!(
+                "# task {id} [{status}] {title} ({agent}){}",
+                if summary.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {summary}")
+                }
+            );
+        }
+        AgentEvent::Workflow {
+            name,
+            status,
+            summary,
+        } => eprintln!("\n# workflow {name} {status}: {summary}"),
         AgentEvent::Notice { text } => eprintln!("# {text}"),
         AgentEvent::Usage { .. } | AgentEvent::TurnStart { .. } | AgentEvent::TurnEnd { .. } => {}
     }
@@ -1075,6 +1123,33 @@ fn cmd_doctor(args: &[String]) -> i32 {
         None => println!("  git        : not a repository"),
     }
 
+    let skills = harmus_core::skills::discover(&config.project_root);
+    println!(
+        "  skills     : {} found, {} active, {} error(s)",
+        skills.skills.len(),
+        skills.active().len(),
+        skills.errors()
+    );
+    let memory = harmus_core::memory::load(&config.project_root);
+    println!(
+        "  memory     : {} entr{}",
+        memory.entries.len(),
+        if memory.entries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        }
+    );
+    let index_path = harmus_core::index::index_path(&config.project_root);
+    println!(
+        "  index      : {}",
+        if index_path.is_file() {
+            format!("cached at {}", index_path.display())
+        } else {
+            "not built yet (run `harmus index`)".to_string()
+        }
+    );
+
     let profile = harmus_core::verify::detect(&config.project_root, &config.verify);
     println!("  project    : {}", profile.kind.as_str());
     println!(
@@ -1102,8 +1177,11 @@ fn cmd_doctor(args: &[String]) -> i32 {
         config.compact_keep_recent
     );
     println!(
-        "  security   : confirmBash={}, allowDestructive={}, workspaceOnly={}",
-        config.confirm_bash, config.allow_destructive, !config.allow_outside_workspace
+        "  security   : autonomy={}, confirmBash={}, allowDestructive={}, workspaceOnly={}",
+        config.autonomy.as_str(),
+        config.confirm_bash,
+        config.allow_destructive,
+        !config.allow_outside_workspace
     );
     println!(
         "  routing    : {}",
