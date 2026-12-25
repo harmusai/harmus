@@ -165,6 +165,9 @@ fn truncate_for_event(s: &str) -> String {
 /// retried before the turn is reported as incomplete.
 const MAX_EMPTY_RESPONSES: u32 = 2;
 const MAX_PLAN_NUDGES: u32 = 2;
+/// A response cut off by the output token limit is not a completion. Nudge a
+/// bounded number of times, then fail with an actionable error.
+const MAX_TRUNCATED_RESPONSES: u32 = 2;
 
 type EventSink = Box<dyn FnMut(AgentEvent) + Send>;
 type ExternalToolFn = Box<dyn Fn(&ToolCall) -> ToolResult + Send>;
@@ -363,6 +366,7 @@ fn run_loop(
     let mut empty_responses: u32 = 0;
     let mut plan_nudges: u32 = 0;
     let mut review_nudges: u32 = 0;
+    let mut truncated_responses: u32 = 0;
     let mut recent_calls: Vec<String> = Vec::new();
     let mut commands: Vec<CommandRecord> = Vec::new();
     let mut delegations: u32 = 0;
@@ -466,6 +470,35 @@ fn run_loop(
 
         outcome.text.push_str(&reply.text);
         outcome.turns += 1;
+
+        // A truncated response is not a completion: the text or the tool
+        // arguments may stop mid-token. Record it, tell the user, and ask the
+        // model to continue from where it stopped.
+        if reply.truncated {
+            if truncated_responses >= MAX_TRUNCATED_RESPONSES {
+                return Err(
+                    "the model repeatedly hit the output token limit; increase maxOutputTokens or narrow the task"
+                        .into(),
+                );
+            }
+            truncated_responses += 1;
+            (hooks.emit)(AgentEvent::Notice {
+                text: format!(
+                    "the model hit its output token limit (response {truncated_responses}/{MAX_TRUNCATED_RESPONSES}); asking it to continue"
+                ),
+            });
+            if reply.tool_calls.is_empty() {
+                session.push_message(Message::user_text(
+                    "[harmus] Your previous response was cut off because it reached the output token limit. Continue exactly where it stopped. If a file change was cut off, re-issue the complete tool call.",
+                ));
+                (hooks.emit)(AgentEvent::TurnEnd { turn });
+                continue;
+            }
+        } else {
+            // Only consecutive truncations indicate a model or limit problem.
+            // A successful turn between them resets the budget.
+            truncated_responses = 0;
+        }
 
         if reply.tool_calls.is_empty() {
             // A turn that claims to be done with no text and no tool call is
@@ -768,6 +801,13 @@ fn run_loop(
             (hooks.emit)(AgentEvent::Notice { text });
         }
 
+        if reply.truncated {
+            // Keep the nudge in the same user turn as the tool results so
+            // providers never see two consecutive user messages.
+            results.push(ContentBlock::text(
+                "[harmus] Your previous response was cut off at the output token limit after these tool calls. Continue the task from the current state; do not repeat a tool call whose result you already have.",
+            ));
+        }
         session.push_message(Message::user_blocks(results));
         (hooks.emit)(AgentEvent::TurnEnd { turn });
     }
@@ -1266,6 +1306,7 @@ mod tests {
             let mut turns = self.turns.lock().unwrap();
             if turns.is_empty() {
                 return Ok(AssistantTurn {
+                    truncated: false,
                     text: "done".into(),
                     tool_calls: vec![],
                     usage: Usage {
@@ -1297,6 +1338,7 @@ mod tests {
 
     fn text_turn(text: &str) -> AssistantTurn {
         AssistantTurn {
+            truncated: false,
             text: text.into(),
             tool_calls: vec![],
             usage: Usage {
@@ -1308,6 +1350,7 @@ mod tests {
 
     fn tool_turn(name: &str, input: Value) -> AssistantTurn {
         AssistantTurn {
+            truncated: false,
             text: String::new(),
             tool_calls: vec![ToolCall::new("c1", name, input)],
             usage: Usage {
@@ -1687,6 +1730,7 @@ mod tests {
         call.parse_error = Some("not JSON".into());
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![call],
                 usage: Usage::default(),
@@ -1985,5 +2029,121 @@ mod tests {
         assert_eq!(parse_exit_code("out\n(exit code Some(1), 12ms)"), Some(1));
         assert_eq!(parse_exit_code("out\n(exit ?, 12ms)"), None);
         assert_eq!(parse_exit_code("out\n(exit code None, 12ms)"), None);
+    }
+
+    fn truncated_turn(text: &str) -> AssistantTurn {
+        AssistantTurn {
+            truncated: true,
+            ..text_turn(text)
+        }
+    }
+
+    #[test]
+    fn a_truncated_response_is_continued_not_accepted() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            truncated_turn("the answer is"),
+            text_turn("the answer is 42"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "answer",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert_eq!(outcome.turns, 2);
+        assert!(outcome.text.contains("42"), "{}", outcome.text);
+        let nudges = session
+            .messages()
+            .iter()
+            .flat_map(|m| m.content.iter())
+            .filter(|block| matches!(block, ContentBlock::Text { text } if text.contains("output token limit")))
+            .count();
+        assert_eq!(nudges, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn isolated_truncations_do_not_exhaust_the_retry_budget() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            truncated_turn("partial one"),
+            tool_turn("read", json!({"path": "a.txt"})),
+            truncated_turn("partial two"),
+            tool_turn("read", json!({"path": "a.txt"})),
+            truncated_turn("partial three"),
+            text_turn("done"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "read twice",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert_eq!(outcome.turns, 6);
+        assert!(outcome.text.contains("done"), "{}", outcome.text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn repeated_truncation_fails_with_actionable_error() {
+        let (dir, session) = session();
+        let provider = ScriptedProvider::new(vec![
+            truncated_turn("one"),
+            truncated_turn("two"),
+            truncated_turn("three"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let err = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "answer",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap_err();
+        assert!(err.contains("output token limit"), "{err}");
+        assert!(err.contains("maxOutputTokens"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_truncated_turn_with_tool_calls_executes_then_continues() {
+        let (dir, session) = session();
+        std::fs::write(dir.join("a.txt"), "hello").unwrap();
+        let provider = ScriptedProvider::new(vec![
+            AssistantTurn {
+                truncated: true,
+                ..tool_turn("read", json!({"path": "a.txt"}))
+            },
+            text_turn("read it"),
+        ]);
+        let mut config = Config::default();
+        config.verify.auto = false;
+        let outcome = run_turn(
+            &session,
+            &provider,
+            &config,
+            &[],
+            "read a.txt",
+            &mut AgentHooks::noop(),
+        )
+        .unwrap();
+        assert_eq!(outcome.tool_calls, 1);
+        assert!(outcome.text.contains("read it"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

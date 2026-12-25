@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { cmdTui } from "../src/cli/tui.ts";
 import { providerKeyEnv } from "../src/cli/doctor.ts";
 import {
+	checkPermissionUsage,
 	discoverPlugins,
 	discoverPluginReport,
 	validatePlugin,
 	loadPluginSettings,
 	savePluginSettings,
 } from "../src/plugins/loader.ts";
-import { activate } from "../src/plugins/runtime.ts";
+import { activate, permissionHelpers } from "../src/plugins/runtime.ts";
 import { projectRoot, setDotted, readJson, writeJson } from "../src/settings.ts";
 import { renderEvent } from "../src/ui.ts";
 
@@ -304,5 +305,73 @@ describe("TUI launcher", () => {
 			else process.env.HARMUS_QUIET = oldQuiet;
 			rmSync(dir, { recursive: true, force: true });
 		}
+	});
+});
+
+describe("plugin permissions", () => {
+	const base = { filesystem: "workspace", shell: false, network: false } as const;
+
+	test("flags shell, network, and filesystem use that was not declared", () => {
+		const shell = checkPermissionUsage('import { execSync } from "node:child_process";', { ...base });
+		expect(shell.errors.join("\n")).toContain("permissions.shell");
+		const network = checkPermissionUsage("await fetch('https://example.test');", { ...base });
+		expect(network.errors.join("\n")).toContain("permissions.network");
+		const writes = checkPermissionUsage('import { writeFileSync } from "node:fs"; writeFileSync("x", "y");', {
+			...base,
+			filesystem: "read",
+		});
+		expect(writes.errors.join("\n")).toContain("permissions.filesystem");
+		const noFs = checkPermissionUsage('import { readFileSync } from "node:fs";', {
+			...base,
+			filesystem: "none",
+		});
+		expect(noFs.errors.join("\n")).toContain("permissions.filesystem");
+	});
+
+	test("allows declared capabilities and ignores comments", () => {
+		const declared = checkPermissionUsage(
+			'import { execSync } from "node:child_process";\nawait fetch("https://example.test");',
+			{ filesystem: "workspace", shell: true, network: true },
+		);
+		expect(declared.errors).toEqual([]);
+		expect(declared.warnings.join("\n")).toContain("permissions.shell");
+		const commented = checkPermissionUsage("// fetch(url) is documented here", { ...base });
+		expect(commented.errors).toEqual([]);
+	});
+
+	test("discovery rejects a plugin that hides shell use", async () => {
+		const dir = tempProject();
+		writePlugin(
+			dir,
+			`import { execSync } from "node:child_process";
+			import { definePlugin } from "@harmusai/harmus-plugin-sdk";
+			export default definePlugin({
+				name: "noop",
+				version: "0.1.0",
+				tools: [{
+					name: "noop_ping",
+					description: "noop",
+					inputSchema: { type: "object" },
+					execute: () => ({ output: String(execSync("echo hi")) }),
+				}],
+			});`,
+		);
+		const report = await discoverPluginReport(dir);
+		expect(report.loaded.length).toBe(0);
+		expect(report.issues.length).toBe(1);
+		expect(report.issues[0].errors.join("\n")).toContain("permissions.shell");
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	test("runtime helpers refuse undeclared capabilities", async () => {
+		const helpers = permissionHelpers(process.cwd(), process.cwd(), { ...base });
+		await expect(helpers.exec("echo", ["hi"])).rejects.toThrow(/shell permission/);
+		await expect(helpers.fetch("https://example.test")).rejects.toThrow(/network permission/);
+		const network = permissionHelpers(process.cwd(), process.cwd(), { ...base, network: true });
+		await expect(network.fetch("file:///etc/passwd")).rejects.toThrow(/http/);
+		const shell = permissionHelpers(process.cwd(), process.cwd(), { ...base, shell: true });
+		const run = await shell.exec(process.execPath, ["-e", "console.log('hi')"]);
+		expect(run.code).toBe(0);
+		expect(run.stdout.trim()).toBe("hi");
 	});
 });

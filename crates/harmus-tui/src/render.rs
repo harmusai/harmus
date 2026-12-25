@@ -45,8 +45,13 @@ impl StyledLine {
         self.spans.iter().map(|s| s.text.as_str()).collect()
     }
 
-    pub fn char_count(&self) -> usize {
-        self.spans.iter().map(|s| s.text.chars().count()).sum()
+    /// Terminal cells the line occupies, counting wide CJK and emoji
+    /// characters as two cells and combining marks as zero.
+    pub fn display_width(&self) -> usize {
+        self.spans
+            .iter()
+            .map(|span| span.text.chars().map(char_cells).sum::<usize>())
+            .sum()
     }
 
     /// Marks every occurrence of `query`, case-insensitively, for display.
@@ -298,12 +303,52 @@ fn structural_prefix(line: &str) -> bool {
         || numbered
 }
 
+/// Terminal cells one character occupies. A small, dependency-free subset of
+/// Unicode east-asian width: control and combining characters are zero,
+/// common CJK/emoji ranges are two, everything else is one.
+pub fn char_cells(c: char) -> usize {
+    let cp = c as u32;
+    if cp == 0 || cp < 0x20 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    let combining = (0x0300..=0x036f).contains(&cp)
+        || (0x1ab0..=0x1aff).contains(&cp)
+        || (0x1dc0..=0x1dff).contains(&cp)
+        || (0x20d0..=0x20ff).contains(&cp)
+        || (0xfe20..=0xfe2f).contains(&cp);
+    if combining {
+        return 0;
+    }
+    let wide = cp >= 0x1100
+        && (cp <= 0x115f
+            || cp == 0x2329
+            || cp == 0x232a
+            || ((0x2e80..=0xa4cf).contains(&cp) && cp != 0x303f)
+            || (0xac00..=0xd7a3).contains(&cp)
+            || (0xf900..=0xfaff).contains(&cp)
+            || (0xfe10..=0xfe19).contains(&cp)
+            || (0xfe30..=0xfe6f).contains(&cp)
+            || (0xff00..=0xff60).contains(&cp)
+            || (0xffe0..=0xffe6).contains(&cp)
+            || (0x1f300..=0x1f64f).contains(&cp)
+            || (0x1f680..=0x1f6ff).contains(&cp)
+            || (0x1f900..=0x1f9ff).contains(&cp)
+            || (0x20000..=0x3fffd).contains(&cp));
+    if wide {
+        2
+    } else {
+        1
+    }
+}
+
 /// Wraps one rendered row to `max` cells, repeating its prefix as a hanging
 /// indent. The scrollback cannot reflow rows the way a terminal reflows soft
 /// wraps, so wrapping here keeps continuation lines aligned under the text.
+/// `max` is clamped to at least one cell so a very narrow terminal still
+/// produces one character per row instead of overflowing.
 pub fn wrap_line(line: StyledLine, max: usize) -> Vec<StyledLine> {
-    let max = max.max(8);
-    if line.char_count() <= max {
+    let max = max.max(1);
+    if line.display_width() <= max {
         return vec![line];
     }
     let chars: Vec<(char, StyleKey)> = line
@@ -324,14 +369,29 @@ pub fn wrap_line(line: StyledLine, max: usize) -> Vec<StyledLine> {
                 break;
             }
         }
-        let limit = if first {
+        let budget = if first {
             max
         } else {
-            max.saturating_sub(indent).max(8)
+            max.saturating_sub(indent).max(1)
         };
-        let mut end = (start + limit).min(chars.len());
+        let mut used = 0usize;
+        let mut end = start;
+        let mut last_space: Option<usize> = None;
+        while end < chars.len() {
+            let cells = char_cells(chars[end].0);
+            // Always take at least one character, even when a single wide
+            // character is wider than the remaining budget.
+            if end > start && used + cells > budget {
+                break;
+            }
+            if chars[end].0 == ' ' {
+                last_space = Some(end);
+            }
+            used += cells;
+            end += 1;
+        }
         if end < chars.len() {
-            if let Some(space) = (start..end).rev().find(|&at| chars[at].0 == ' ') {
+            if let Some(space) = last_space {
                 if space > start {
                     end = space;
                 }
@@ -341,7 +401,7 @@ pub fn wrap_line(line: StyledLine, max: usize) -> Vec<StyledLine> {
             end -= 1;
         }
         if end <= start {
-            end = (start + limit).min(chars.len());
+            end = (start + 1).min(chars.len());
         }
         let mut row = StyledLine::default();
         if !first {
@@ -1351,5 +1411,50 @@ mod tests {
         }
         let line = renderer.push_line("```");
         assert_eq!(line.text(), "└");
+    }
+
+    #[test]
+    fn char_cells_counts_wide_and_combining_characters() {
+        assert_eq!(char_cells('a'), 1);
+        assert_eq!(char_cells('你'), 2);
+        assert_eq!(char_cells('😀'), 2);
+        assert_eq!(char_cells('\u{0301}'), 0);
+        assert_eq!(char_cells('\t'), 0);
+        let line = StyledLine::plain("a你😀", StyleKey::Text);
+        assert_eq!(line.display_width(), 5);
+    }
+
+    #[test]
+    fn wrap_line_degrades_to_one_cell_in_a_tiny_terminal() {
+        let line = StyledLine::plain("abcdef", StyleKey::Text);
+        let rows = wrap_line(line, 1);
+        assert_eq!(rows.len(), 6);
+        for row in &rows {
+            assert_eq!(row.display_width(), 1);
+        }
+        let joined: String = rows.iter().map(StyledLine::text).collect();
+        assert_eq!(joined, "abcdef");
+    }
+
+    #[test]
+    fn wrap_line_never_splits_a_wide_character() {
+        let line = StyledLine::plain("你好世界你好", StyleKey::Text);
+        let rows = wrap_line(line, 5);
+        for row in &rows {
+            assert!(row.display_width() <= 6, "{:?}", row.text());
+            assert_eq!(row.text().chars().count() % 2, 0, "{:?}", row.text());
+        }
+        let joined: String = rows.iter().map(StyledLine::text).collect();
+        assert_eq!(joined, "你好世界你好");
+    }
+
+    #[test]
+    fn wrap_line_with_a_hanging_indent_stays_within_a_narrow_width() {
+        let line = StyledLine::plain("  • 你好世界", StyleKey::Text);
+        let rows = wrap_line(line, 4);
+        assert!(rows.len() > 1);
+        for row in &rows {
+            assert!(row.display_width() <= 6, "{:?}", row.text());
+        }
     }
 }

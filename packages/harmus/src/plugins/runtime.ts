@@ -10,15 +10,20 @@
 import type { CoreEvent, ExternalToolSpec } from "../core-bridge.ts";
 import type { CoreBridge } from "../core-bridge.ts";
 import type {
+	ExecOptions,
+	ExecResult,
 	HarmusPlugin,
 	PluginConfig,
 	PluginContext,
+	PluginFetchInit,
+	PluginFetchResponse,
 	PluginPermissions,
 	ToolContext,
 } from "@harmusai/harmus-plugin-sdk";
 import type { LoadedPlugin } from "./loader.ts";
 import { BUILTIN_TOOL_NAMES } from "./loader.ts";
 import { resolve, sep } from "node:path";
+import { spawn } from "node:child_process";
 
 const TOOL_TIMEOUT_MS = 60_000;
 
@@ -60,6 +65,86 @@ function resolvePathFor(cwd: string, root: string, permissions: Required<PluginP
 	};
 }
 
+const EXEC_OUTPUT_CAP = 1_000_000;
+
+/**
+ * Host-provided capabilities gated by the plugin's declared permissions.
+ * These are the only supported ways for a plugin to run a process or reach
+ * the network; a plugin that imports `node:child_process` or calls `fetch`
+ * directly is rejected at load time by the loader's preflight check.
+ */
+export function permissionHelpers(
+	cwd: string,
+	root: string,
+	permissions: Required<PluginPermissions>,
+) {
+	const resolvePath = resolvePathFor(cwd, root, permissions);
+	return {
+		resolvePath,
+		async exec(command: string, args: string[] = [], options: ExecOptions = {}): Promise<ExecResult> {
+			if (!permissions.shell) {
+				throw new Error(
+					"this plugin does not have shell permission; declare permissions.shell: true to run processes",
+				);
+			}
+			if (!command.trim()) {
+				throw new Error("exec: command must not be empty");
+			}
+			const workdir = options.cwd ? resolvePath(options.cwd) : cwd;
+			const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 30_000, 1000), 300_000);
+			return await new Promise<ExecResult>((resolvePromise, reject) => {
+				const child = spawn(command, args, { cwd: workdir, shell: false });
+				let stdout = "";
+				let stderr = "";
+				let settled = false;
+				const finish = (code: number) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					resolvePromise({ code, stdout, stderr });
+				};
+				const timer = setTimeout(() => {
+					if (settled) return;
+					child.kill("SIGKILL");
+					stderr += `\n[exec timed out after ${timeoutMs}ms]`;
+					finish(124);
+				}, timeoutMs);
+				child.stdout?.on("data", (chunk) => {
+					if (stdout.length < EXEC_OUTPUT_CAP) stdout += String(chunk);
+				});
+				child.stderr?.on("data", (chunk) => {
+					if (stderr.length < EXEC_OUTPUT_CAP) stderr += String(chunk);
+				});
+				child.on("error", (error) => {
+					if (settled) return;
+					settled = true;
+					clearTimeout(timer);
+					reject(new Error(`exec failed to start ${command}: ${String(error)}`));
+				});
+				child.on("close", (code) => finish(code ?? 1));
+			});
+		},
+		async fetch(url: string, init: PluginFetchInit = {}): Promise<PluginFetchResponse> {
+			if (!permissions.network) {
+				throw new Error(
+					"this plugin does not have network permission; declare permissions.network: true to fetch URLs",
+				);
+			}
+			let parsed: URL;
+			try {
+				parsed = new URL(url);
+			} catch {
+				throw new Error(`fetch: not a valid URL: ${url}`);
+			}
+			if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+				throw new Error("fetch: only http:// and https:// URLs are allowed");
+			}
+			const response = await globalThis.fetch(parsed, init as RequestInit);
+			return response;
+		},
+	};
+}
+
 function contextFor(
 	dir: string,
 	cwd: string,
@@ -93,7 +178,7 @@ function toolContext(
 			HARMUS_SESSION_ID: session.id,
 			HARMUS_MODEL: session.model,
 		},
-		resolvePath: resolvePathFor(cwd, root, permissions),
+		...permissionHelpers(cwd, root, permissions),
 	};
 }
 

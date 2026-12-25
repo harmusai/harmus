@@ -12,7 +12,7 @@ import {
         validatePlugin,
 } from "../plugins/loader.ts";
 import type { LoadedPlugin, PluginIssue, PluginSettings } from "../plugins/loader.ts";
-import { activate } from "../plugins/runtime.ts";
+import { activate, permissionHelpers } from "../plugins/runtime.ts";
 import { bold, dim, green, red, yellow, accent } from "../ansi.ts";
 import { projectRoot } from "../settings.ts";
 import { plural } from "../ui.ts";
@@ -67,7 +67,7 @@ const PLUGIN_PKG = (name: string) => `{
 	"main": "index.ts",
 	"keywords": ["harmus-plugin"],
 	"dependencies": {
-		"@harmusai/harmus-plugin-sdk": "workspace:0.6.0"
+		"@harmusai/harmus-plugin-sdk": "workspace:0.7.0"
 	}
 }
 `;
@@ -312,15 +312,14 @@ async function runPluginCommand(args: string[], cwd: string, root: string): Prom
                 env: { HARMUS_CWD: cwd },
                 config: plugin?.config ?? {},
                 permissions: plugin?.permissions ?? { filesystem: "workspace", shell: false, network: false },
-                resolvePath: (path: string) => {
-                        const resolved = resolve(cwd, path);
-                        if (resolved !== cwd && !resolved.startsWith(`${cwd}/`)) {
-                                throw new Error(`path escapes the workspace: ${path}`);
-                        }
-                        return resolved;
-                },
+                ...permissionHelpers(cwd, root, plugin?.permissions ?? { filesystem: "workspace", shell: false, network: false }),
                 stdout: (line: string) => console.log(line),
         };
-        const code = await entry.run(argv, ctx);
-        return typeof code === "number" ? code : 0;
+        try {
+                const code = await entry.run(argv, ctx);
+                return typeof code === "number" ? code : 0;
+        } catch (e) {
+                console.error(`${red("harmus:")} plugin command ${name} failed: ${String(e)}`);
+                return 1;
+        }
 }

@@ -159,6 +159,11 @@ pub struct AssistantTurn {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
+    /// Set when the provider stopped because it reached the output token
+    /// limit (`finish_reason: "length"`, `stop_reason: "max_tokens"`,
+    /// `finishReason: "MAX_TOKENS"`). The text or tool arguments may be cut
+    /// off, so the agent must not treat the turn as a completion.
+    pub truncated: bool,
 }
 
 /// Whether a provider talks to a remote API or a local runtime.

@@ -115,6 +115,30 @@ Environment equivalents: `HARMUS_PLANNING_MODEL`,
 `HARMUS_IMPLEMENTATION_MODEL`, `HARMUS_REVIEW_MODEL`,
 `HARMUS_SUMMARIZATION_MODEL`. `harmus config` prints the active routing.
 
+## Truncated responses
+
+A stream that ends because the model hit its output token limit is not a
+completed answer. Harmus records the finish reason and marks the turn as
+truncated:
+
+| Provider | Signal |
+| --- | --- |
+| OpenAI-compatible (OpenAI, OpenRouter, Groq, DeepSeek, Mistral, xAI, Together, Fireworks, Ollama, LM Studio, llama.cpp) | `finish_reason` `length` or `max_tokens` |
+| Anthropic | `message_delta.stop_reason` `max_tokens` |
+| Google Gemini | `finishReason` `MAX_TOKENS` |
+
+When a turn is truncated, the agent does not treat it as complete. It tells
+you the response was cut off, asks the model to continue from where it
+stopped, and refuses to repeat that more than twice. If a tool call was cut
+mid-JSON, the provider preserves the parse error and the agent returns it to
+the model with instructions to re-issue a complete call instead of executing
+partial arguments. Google safety stops (`SAFETY`, `RECITATION`, `BLOCKLIST`,
+`PROHIBITED_CONTENT`, `SPII`) and OpenAI-compatible `content_filter` are
+reported as errors, not as completed answers.
+
+Raise `max_output_tokens` in config, or narrow the task, when the error says
+the limit was hit repeatedly.
+
 ## Switching mid-session
 
 In the TUI: `/model ollama/llama3.3` switches without restarting the

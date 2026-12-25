@@ -49,7 +49,7 @@ ARM64. Windows currently uses the CLI (`harmus ask`, `harmus review`) while
 the TUI is built from source on Unix hosts.
 
 ```sh
-sh install.sh --tag v0.5.0      # explicit release
+sh install.sh --tag v0.7.0      # explicit release
 sh install.sh --source          # force a source build
 sh install.sh --prebuilt        # fail instead of falling back
 ```
@@ -76,6 +76,28 @@ harmus models --set ollama/llama3.3
 harmus                         # launch the interactive TUI
 harmus ask "summarize this repo"   # or run a one-shot task
 ```
+
+## What's new in 0.7.0
+
+- **A truncated model response is never a success.** Providers report
+  `finish_reason` `length`/`max_tokens`, Anthropic `max_tokens`, and Gemini
+  `MAX_TOKENS`; the agent continues the answer, refuses to loop, and fails
+  with an actionable error instead of reporting completion.
+- **`harmus context` explains itself.** Every loaded file shows its role,
+  size, and estimated token cost against the context budget; skipped files
+  are listed with the reason (`.harmusignore`, empty, unreadable).
+- **Plugin permissions are enforced.** `ctx.exec`, `ctx.fetch`, and
+  `ctx.resolvePath` check declared capabilities, and validation rejects an
+  entry module that uses shell, network, or filesystem writes without
+  declaring them. Plugin failures become tool errors, not crashes.
+- **Workspace boundaries are tighter.** Symlink escapes — including dangling
+  links — are refused after canonicalization, with a regression test.
+- **The TUI handles real terminals.** Wrapping counts display cells, so CJK
+  and emoji stay aligned; width clamps to one cell and the footer collapses
+  in tiny windows instead of overflowing.
+
+Full details: [v0.7.0 release notes](docs/releases/v0.7.0.md) and
+[v0.7.0 audit](docs/releases/v0.7.0-audit.md).
 
 ## What is Harmus?
 
@@ -184,7 +206,7 @@ harmus init       # scaffold harmus.md, .harmus/, .harmusignore
 harmus context    # show exactly what is loaded, and why
 ```
 
-See [docs/context-files.md](docs/context-files.md).
+See [docs/context-files.md](docs/context-files.md) and [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Project directory
 
@@ -274,9 +296,9 @@ The Plugin Development SDK ships in-repo at [`packages/harmus-plugin-sdk`](packa
 | `harmus autonomy [--json]` | Autonomy level and approval policy |
 | `harmus models [--set id]` | Model catalog and selection |
 | `harmus init` | Scaffold `.harmus/`, `harmus.md`, `.harmusignore` |
-| `harmus context [--render]` | Show which markdown files load, and in what order |
+| `harmus context [--render] [--json]` | Explain loaded markdown: roles, sizes, estimated tokens, budget, and omitted files |
 | `harmus sessions [list\|show\|search\|resume\|rename\|delete]` | Saved sessions and transcripts |
-| `harmus plugins [list\|info\|enable\|disable\|validate\|config\|create\|run]` | Plugin management |
+| `harmus plugins [list\|info\|enable\|disable\|validate\|config\|create\|run]` | Plugin management, including permission preflight |
 | `harmus config [get\|set]` | Settings (`~/.harmus/config.json`, `.harmus/settings.json`) |
 | `harmus doctor [--network]` | Environment, terminal, workspace, provider, and plugin checks plus an offline self-test; `--network` adds one real model request |
 | `harmus version` | Print the version |
@@ -285,8 +307,8 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
 
 ## Safety
 
-- File tools resolve paths inside the workspace. Outside paths need
-  `security.allowOutsideWorkspace`.
+- File tools resolve and canonicalize paths inside the workspace. Symlinks that
+  escape it are refused. Outside paths need `workspace.allowOutside`.
 - Destructive shell commands need approval unless `security.allowDestructive`
   is set. `git commit`, `git push`, merges, tags, and PR creation always need
   approval; Harmus never commits or pushes on its own.
@@ -294,7 +316,9 @@ Details in [docs/cli-reference.md](docs/cli-reference.md).
   approve them for one run.
 - API keys are redacted from tool output and provider errors.
 - Plugins are validated before loading; invalid plugins are reported and
-  skipped.
+  skipped. Declared `filesystem`, `shell`, and `network` permissions are
+  enforced by `ctx.resolvePath`, `ctx.exec`, and `ctx.fetch`, and a plugin
+  that uses a capability without declaring it is rejected.
 - Checkpoint restoration refuses to overwrite files changed after Harmus
   wrote them, and never runs destructive Git commands.
 - Subagents are disabled by default, cannot delegate again, and inherit the
@@ -327,7 +351,8 @@ send one real request to the configured model.
   detection missed your toolchain.
 
 More detail, including terminal recovery commands, is in
-[docs/cli-reference.md](docs/cli-reference.md#terminal-troubleshooting).
+[docs/cli-reference.md](docs/cli-reference.md#terminal-troubleshooting) and
+[docs/troubleshooting.md](docs/troubleshooting.md).
 
 ## Development
 

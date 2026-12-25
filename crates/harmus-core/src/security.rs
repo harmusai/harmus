@@ -320,6 +320,44 @@ pub fn contains_path(root: &Path, path: &Path) -> bool {
     path.starts_with(&root)
 }
 
+/// Detect a path that leaves the workspace through a symlink whose target
+/// does not exist yet. `canonicalize` cannot resolve a dangling link, so the
+/// lexical result looks contained while a write would create the file at the
+/// link's target. Returns the resolved target when it escapes.
+pub fn symlink_escape(root: &Path, path: &Path) -> Option<PathBuf> {
+    let root = canonicalish(root);
+    let resolved = canonicalish(path);
+    let rel = resolved.strip_prefix(&root).ok()?;
+    let mut prefix = root.clone();
+    for component in rel.components() {
+        prefix.push(component.as_os_str());
+        let Ok(meta) = std::fs::symlink_metadata(&prefix) else {
+            // The rest of the path does not exist, so there is no link left
+            // to follow.
+            break;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(target) = std::fs::read_link(&prefix) else {
+            return Some(prefix);
+        };
+        let target = if target.is_absolute() {
+            target
+        } else {
+            prefix
+                .parent()
+                .map(|parent| parent.join(&target))
+                .unwrap_or(target)
+        };
+        let target = canonicalish(&target);
+        if !target.starts_with(&root) {
+            return Some(target);
+        }
+    }
+    None
+}
+
 /// Resolve a tool path and enforce the workspace boundary.
 ///
 /// Relative paths resolve against `cwd`. Absolute paths and `~` expansion
@@ -342,12 +380,20 @@ pub fn resolve_workspace_path(
         cwd.join(raw)
     };
     let resolved = canonicalish(&joined);
-    if !allow_outside && !contains_path(root, &resolved) {
-        return Err(format!(
-            "path `{input}` resolves to {} which is outside the workspace root {} (set workspace.allowOutside to permit it)",
-            resolved.display(),
-            canonicalish(root).display()
-        ));
+    if !allow_outside {
+        if !contains_path(root, &resolved) {
+            return Err(format!(
+                "path `{input}` resolves to {} which is outside the workspace root {} (set workspace.allowOutside to permit it)",
+                resolved.display(),
+                canonicalish(root).display()
+            ));
+        }
+        if let Some(target) = symlink_escape(root, &resolved) {
+            return Err(format!(
+                "path `{input}` escapes the workspace through a symlink to {} (set workspace.allowOutside to permit it)",
+                target.display()
+            ));
+        }
     }
     Ok(resolved)
 }
@@ -488,5 +534,53 @@ mod tests {
         config.confirm_bash = true;
         let req = bash_approval(&config, "echo hi").unwrap();
         assert_eq!(req.reason, ApprovalReason::ConfirmBash);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_the_workspace() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir();
+        let outside =
+            std::env::temp_dir().join(format!("harmus-outside-{}", crate::util::short_id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("target.txt"), "secret").unwrap();
+
+        // An existing symlink to a directory outside the workspace resolves
+        // outside and is rejected by containment.
+        symlink(&outside, dir.join("escape-dir")).unwrap();
+        let error = resolve_workspace_path("escape-dir/target.txt", &dir, &dir, false).unwrap_err();
+        assert!(error.contains("outside the workspace"), "{error}");
+
+        // A symlink to an existing file outside is rejected too.
+        symlink(outside.join("target.txt"), dir.join("escape-file.txt")).unwrap();
+        let error = resolve_workspace_path("escape-file.txt", &dir, &dir, false).unwrap_err();
+        assert!(error.contains("outside the workspace"), "{error}");
+
+        // A dangling symlink pointing outside looks contained lexically but a
+        // write would create the file outside the workspace.
+        let dangling_target = outside.join("new-file.txt");
+        symlink(&dangling_target, dir.join("dangling.txt")).unwrap();
+        let error = resolve_workspace_path("dangling.txt", &dir, &dir, false).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(error.contains("new-file.txt"), "{error}");
+
+        // A dangling symlink used as an intermediate directory is blocked as
+        // well.
+        let dangling_dir = outside.join("new-dir");
+        symlink(&dangling_dir, dir.join("dangling-dir")).unwrap();
+        let error = resolve_workspace_path("dangling-dir/file.txt", &dir, &dir, false).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+
+        // Symlinks that stay inside the workspace are allowed.
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        symlink(dir.join("inside"), dir.join("inside-link")).unwrap();
+        assert!(resolve_workspace_path("inside-link", &dir, &dir, false).is_ok());
+
+        // The explicit opt-out still permits paths outside the workspace.
+        assert!(resolve_workspace_path("dangling.txt", &dir, &dir, true).is_ok());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 }

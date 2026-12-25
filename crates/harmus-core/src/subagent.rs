@@ -682,6 +682,7 @@ mod tests {
             let mut turns = self.turns.lock().unwrap();
             if turns.is_empty() {
                 return Ok(AssistantTurn {
+                    truncated: false,
                     text: "done".into(),
                     tool_calls: vec![],
                     usage: Usage::default(),
@@ -707,6 +708,7 @@ mod tests {
         let (dir, ctx) = ctx();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![ToolCall::new(
                     "c1",
@@ -716,6 +718,7 @@ mod tests {
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: "The file says hello.".into(),
                 tool_calls: vec![],
                 usage: Usage::default(),
@@ -761,6 +764,7 @@ mod tests {
         let (dir, ctx) = ctx();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![ToolCall::new(
                     "c1",
@@ -770,6 +774,7 @@ mod tests {
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: "blocked".into(),
                 tool_calls: vec![],
                 usage: Usage::default(),
@@ -794,6 +799,7 @@ mod tests {
         let (dir, ctx) = ctx();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![ToolCall::new("c1", "ls", serde_json::json!({}))],
                 usage: Usage::default(),
@@ -823,6 +829,7 @@ mod tests {
         let (dir, ctx) = ctx();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![
                     ToolCall::new("c1", "ls", serde_json::json!({})),
@@ -855,6 +862,7 @@ mod tests {
         let (dir, ctx) = ctx();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![ToolCall::new("c1", "ls", serde_json::json!({}))],
                 usage: Usage::default(),
@@ -895,6 +903,7 @@ mod tests {
         ctx.session = Some(Arc::clone(&session));
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![ToolCall::new(
                     "c1",
@@ -904,6 +913,7 @@ mod tests {
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: "wrote it".into(),
                 tool_calls: vec![],
                 usage: Usage::default(),

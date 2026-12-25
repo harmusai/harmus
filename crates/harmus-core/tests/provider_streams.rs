@@ -425,3 +425,112 @@ fn google_retries_after_a_partial_stream() {
     assert_eq!(collect(&provider, &messages).0.unwrap(), "complete");
     server.join().unwrap();
 }
+
+fn turn_of(provider: &dyn Provider, messages: &[Message]) -> harmus_core::types::AssistantTurn {
+    let cancel = AtomicBool::new(false);
+    provider
+        .chat(&request(messages, "system"), &mut |_| {}, &cancel)
+        .expect("stream should complete")
+}
+
+#[test]
+fn openai_flags_a_response_cut_off_by_the_token_limit() {
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+    let (base, server) = serve(vec![body]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        base,
+        None,
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let turn = turn_of(&provider, &[Message::user_text("hi")]);
+    assert_eq!(turn.text, "half an ans");
+    assert!(turn.truncated, "finish_reason=length must set truncated");
+    server.join().unwrap();
+}
+
+#[test]
+fn openai_accepts_content_parts_in_the_delta() {
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"hel\"},{\"type\":\"text\",\"text\":\"lo\"}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let (base, server) = serve(vec![body]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        base,
+        None,
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let turn = turn_of(&provider, &[Message::user_text("hi")]);
+    assert_eq!(turn.text, "hello");
+    assert!(!turn.truncated);
+    server.join().unwrap();
+}
+
+#[test]
+fn anthropic_flags_a_response_cut_off_by_max_tokens() {
+    let body = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let (base, server) = serve(vec![body]);
+    let provider = AnthropicProvider::new(
+        base,
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let turn = turn_of(&provider, &[Message::user_text("hi")]);
+    assert_eq!(turn.text, "half");
+    assert!(turn.truncated, "stop_reason=max_tokens must set truncated");
+    server.join().unwrap();
+}
+
+#[test]
+fn google_flags_max_tokens_and_rejects_safety_stops() {
+    let body = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"half\"}]},\"finishReason\":\"MAX_TOKENS\"}]}\n\n";
+    let (base, server) = serve(vec![body]);
+    let provider = GoogleProvider::new(
+        base,
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let turn = turn_of(&provider, &[Message::user_text("hi")]);
+    assert!(turn.truncated);
+    server.join().unwrap();
+
+    let blocked =
+        "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"SAFETY\"}]}\n\n";
+    let (base, server) = serve(vec![blocked]);
+    let provider = GoogleProvider::new(
+        base,
+        Some("test".into()),
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let (result, _) = collect(&provider, &[Message::user_text("hi")]);
+    let error = result.unwrap_err();
+    assert!(error.contains("SAFETY"), "{error}");
+    server.join().unwrap();
+}
+
+#[test]
+fn openai_reports_content_filter_as_an_error() {
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"blocked\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+    let (base, server) = serve(vec![body]);
+    let provider = OpenAiCompatibleProvider::new(
+        "test".into(),
+        base,
+        None,
+        "test".into(),
+        Duration::from_secs(5),
+        false,
+    );
+    let (result, _) = collect(&provider, &[Message::user_text("hi")]);
+    let error = result.unwrap_err();
+    assert!(error.contains("content_filter"), "{error}");
+    server.join().unwrap();
+}
