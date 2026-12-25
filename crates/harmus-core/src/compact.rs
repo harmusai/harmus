@@ -273,6 +273,7 @@ mod tests {
             }
             emit(StreamEvent::TextDelta("summary".into()));
             Ok(AssistantTurn {
+                truncated: false,
                 text:
                     "The user asked to refactor the parser. Files: src/parse.rs. Next: add tests."
                         .into(),

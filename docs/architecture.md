@@ -50,6 +50,12 @@ transcript. Cancellation sets an atomic flag that the provider checks between
 stream chunks; the worker returns `cancelled`, the UI shows a neutral notice,
 and the session is ready for the next turn.
 
+Rows wrap by terminal cells, not characters: CJK and emoji count as two cells
+and combining marks as zero, so a wide character is never split and the right
+edge stays aligned. Width is clamped to at least one cell, and the footer
+collapses from seven rows to one as height shrinks, so very small windows
+still show a usable prompt instead of overflowing the screen.
+
 Task and workflow events drive a compact board in the status area: the
 workflow name, completed/total counts, the running task with its assigned
 role, and failures. `/tasks` prints the board or the session plan and
@@ -77,7 +83,7 @@ one JSON object per line.
 | `models.list` `{provider?, query?}` | provider catalogs + local models |
 | `model.resolve` `{model?}` | what a model id resolves to |
 | `tools.list` | built-in tool specs |
-| `context.load` `{cwd}` | markdown files that will be injected |
+| `context.load` `{cwd}` | explainable context report: loaded files, sizes, estimated tokens, budget, and omitted files with reasons |
 | `config.get` `{cwd}` | merged configuration |
 | `session.create` `{cwd, model?, tools?}` | new session; `tools` registers plugin tools |
 | `session.resume` `{id}` | reopen a saved session with its history |
@@ -233,6 +239,12 @@ unreachable. Requests retry transient failures (429, 5xx, transport errors)
 with bounded backoff and honor `Retry-After`. Authentication, missing
 endpoint, rate-limit, and server errors are reported with provider-specific
 guidance, and stream interruptions are distinguished from empty completions.
+
+Finish reasons are normalized into one `truncated` flag: OpenAI-compatible
+`length`/`max_tokens`, Anthropic `max_tokens`, and Gemini `MAX_TOKENS`. The
+agent treats a truncated turn as incomplete — it continues the answer or
+returns an actionable error after repeated truncation — instead of reporting
+success because bytes arrived.
 
 ## OpenTUI notes
 

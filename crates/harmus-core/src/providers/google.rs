@@ -243,11 +243,21 @@ impl Provider for GoogleProvider {
                     }
                 }
             }
-            if v.pointer("/candidates/0/finishReason")
+            if let Some(reason) = v
+                .pointer("/candidates/0/finishReason")
                 .and_then(Value::as_str)
-                .is_some_and(|reason| !reason.is_empty())
+                .filter(|reason| !reason.is_empty())
             {
                 finished = true;
+                match reason {
+                    "MAX_TOKENS" => turn.truncated = true,
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
+                        return Err(format!(
+                            "google stopped generating: finishReason {reason}. The request was blocked by the model's safety filters; revise the prompt."
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if let Some(error) = v.get("error") {
                 let message = error

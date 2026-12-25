@@ -654,6 +654,7 @@ mod tests {
             let mut turns = self.turns.lock().unwrap();
             if turns.is_empty() {
                 return Ok(AssistantTurn {
+                    truncated: false,
                     text: "done".into(),
                     tool_calls: vec![],
                     usage: Usage::default(),

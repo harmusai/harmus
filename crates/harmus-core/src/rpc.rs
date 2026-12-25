@@ -5,8 +5,8 @@
 //! answers approval prompts, cancels turns, and executes plugin tools.
 
 use crate::agent::{run_planning_turn, run_turn, AgentEvent, AgentHooks, ExternalTool};
-use crate::config::{instantiate, Config};
-use crate::context::load_context_files;
+use crate::config::{instantiate, Config, TaskKind};
+use crate::context::{load_context_files, load_context_report};
 use crate::security::ApprovalRequest;
 use crate::session::{self, Session};
 use crate::system::build_system_prompt_for;
@@ -403,12 +403,44 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
         }
         "context.load" => {
             let cwd = cwd_of(params);
-            let files = load_context_files(&cwd);
-            let files: Vec<Value> = files
+            let config = Config::load(&cwd);
+            let budget = config
+                .resolve_task_model(TaskKind::Implementation, None)
+                .ok()
+                .map(|resolved| config.context_window_for(&resolved))
+                .unwrap_or(0);
+            let report = load_context_report(&cwd, budget);
+            let files: Vec<Value> = report
+                .files
                 .iter()
-                .map(|f| json!({ "path": f.path.to_string_lossy(), "role": f.role }))
+                .map(|f| {
+                    json!({
+                        "path": f.path.to_string_lossy(),
+                        "role": f.role,
+                        "bytes": f.bytes(),
+                        "tokens": f.tokens(),
+                    })
+                })
                 .collect();
-            Ok(json!({ "files": files }))
+            let omitted: Vec<Value> = report
+                .omitted
+                .iter()
+                .map(|o| {
+                    json!({
+                        "path": o.path.to_string_lossy(),
+                        "role": o.role,
+                        "reason": o.reason,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "files": files,
+                "omitted": omitted,
+                "totalBytes": report.total_bytes,
+                "totalTokens": report.total_tokens,
+                "budgetTokens": report.budget_tokens,
+                "budgetPercent": report.budget_percent(),
+            }))
         }
         "config.get" => {
             let cwd = cwd_of(params);

@@ -276,6 +276,102 @@ function mergePermissions(plugin: HarmusPlugin): Required<PluginPermissions> {
 	};
 }
 
+export interface PermissionUsage {
+	errors: string[];
+	warnings: string[];
+}
+
+const SHELL_PATTERNS: Array<[RegExp, string]> = [
+	[/from\s+["'](?:node:)?child_process["']/, "imports node:child_process"],
+	[/require\(\s*["'](?:node:)?child_process["']\s*\)/, "requires node:child_process"],
+	[/\bBun\.(?:spawn|spawnSync|\$)\b/, "uses Bun.spawn / Bun.$"],
+	[/\bDeno\.(?:run|Command)\b/, "uses Deno.run / Deno.Command"],
+	[/\b(?:execSync|execFileSync|spawnSync|execFile)\s*\(/, "calls a process API"],
+];
+
+const NETWORK_PATTERNS: Array<[RegExp, string]> = [
+	[/from\s+["'](?:node:)?(?:https?|net|tls|dgram|http2)["']/, "imports a network module"],
+	[/require\(\s*["'](?:node:)?(?:https?|net|tls|dgram|http2)["']\s*\)/, "requires a network module"],
+	[/\b(?:globalThis\.)?fetch\s*\(/, "calls fetch"],
+	[/\bnew\s+WebSocket\s*\(/, "opens a WebSocket"],
+	[/\bBun\.connect\b/, "uses Bun.connect"],
+];
+
+const FS_IMPORT: Array<[RegExp, string]> = [
+	[/from\s+["'](?:node:)?fs(?:\/promises)?["']/, "imports node:fs"],
+	[/require\(\s*["'](?:node:)?fs(?:\/promises)?["']\s*\)/, "requires node:fs"],
+	[/\bBun\.(?:file|write)\b/, "uses Bun.file / Bun.write"],
+];
+
+const FS_WRITE_PATTERNS: Array<[RegExp, string]> = [
+	[/\b(?:writeFile|writeFileSync|appendFile|appendFileSync)\s*\(/, "writes files"],
+	[/\b(?:unlink|unlinkSync|rm|rmSync|rmdir|rmdirSync)\s*\(/, "deletes files"],
+	[/\b(?:mkdir|mkdirSync|rename|renameSync|copyFile|copyFileSync|truncate|truncateSync)\s*\(/, "changes the filesystem"],
+	[/\bcreateWriteStream\s*\(/, "opens a write stream"],
+];
+
+/** Remove comments so a documented example does not trip the preflight. */
+function stripComments(source: string): string {
+	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/[^\n]*/g, "$1");
+}
+
+/**
+ * Best-effort static preflight of a plugin's entry module against its
+ * declared permissions. This is a guard rail, not a sandbox: it catches the
+ * common direct uses at load time so a plugin cannot quietly run processes,
+ * reach the network, or touch the filesystem without declaring it. Code
+ * hidden behind dynamic imports or string evaluation is out of scope, which
+ * is documented in docs/plugins.md.
+ */
+export function checkPermissionUsage(
+	source: string,
+	permissions: Required<PluginPermissions>,
+	dir = "<plugin>",
+): PermissionUsage {
+	const errors: string[] = [];
+	const warnings: string[] = [];
+	const code = stripComments(source);
+	const check = (patterns: Array<[RegExp, string]>, allowed: boolean, permission: string) => {
+		if (allowed) return;
+		for (const [pattern, action] of patterns) {
+			if (pattern.test(code)) {
+				errors.push(
+					`${dir}: the plugin ${action} but permissions.${permission} is false; declare it explicitly in the plugin object`,
+				);
+				return;
+			}
+		}
+	};
+	check(SHELL_PATTERNS, permissions.shell, "shell");
+	check(NETWORK_PATTERNS, permissions.network, "network");
+	if (permissions.filesystem === "none") {
+		for (const [pattern, action] of FS_IMPORT) {
+			if (pattern.test(code)) {
+				errors.push(
+					`${dir}: the plugin ${action} but permissions.filesystem is "none"; declare "read" or "workspace"`,
+				);
+				break;
+			}
+		}
+	} else if (permissions.filesystem === "read") {
+		for (const [pattern, action] of FS_WRITE_PATTERNS) {
+			if (pattern.test(code)) {
+				errors.push(
+					`${dir}: the plugin ${action} but permissions.filesystem is "read"; declare "workspace" to modify files`,
+				);
+				break;
+			}
+		}
+	}
+	if (permissions.shell) {
+		warnings.push(`${dir}: permissions.shell is true; the plugin may start processes`);
+	}
+	if (permissions.network) {
+		warnings.push(`${dir}: permissions.network is true; the plugin may reach the network`);
+	}
+	return { errors, warnings };
+}
+
 async function loadPluginDir(
 	dir: string,
 	source: LoadedPlugin["source"],
@@ -327,15 +423,37 @@ async function loadPluginDir(
 	if (!validation.ok) {
 		return { issue: { dir, source, name: plugin.name, errors: validation.errors, warnings: validation.warnings } };
 	}
+	const permissions = mergePermissions(plugin);
+	let entrySource = "";
+	try {
+		entrySource = readFileSync(entry, "utf8");
+	} catch {
+		/* preflight is best-effort; a missing source file fails at import */
+	}
+	const usage = checkPermissionUsage(entrySource, permissions, dir);
+	if (usage.errors.length > 0) {
+		return {
+			issue: {
+				dir,
+				source,
+				name: plugin.name,
+				errors: usage.errors,
+				warnings: [...validation.warnings, ...usage.warnings],
+			},
+		};
+	}
 	return {
 		loaded: {
 			plugin,
 			dir: resolve(dir),
 			source,
 			enabled: !settings.disabled.includes(plugin.name),
-			permissions: mergePermissions(plugin),
+			permissions,
 			config: settings.config[plugin.name] ?? {},
-			validation,
+			validation: {
+				...validation,
+				warnings: [...validation.warnings, ...usage.warnings],
+			},
 		},
 	};
 }

@@ -4,6 +4,75 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-25
+
+### Added
+
+- Truncation is a first-class outcome. Every provider reports when a response
+  stopped at the output token limit (OpenAI-compatible `length` and
+  `max_tokens`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`). The agent marks
+  the turn, asks the model to continue, and ends with an actionable error
+  after repeated truncation instead of reporting the task complete
+- `AssistantTurn.truncated`, propagated through the agent loop, review, and
+  mock provider, with unit and provider-stream regression tests
+- Explainable context loading. `harmus context`, `harmus context --json`, and
+  JSON-RPC `context.load` report each file's role, size, estimated tokens,
+  the context budget, and every skipped file with a reason. The loader and
+  the report share one implementation
+- `.harmusignore` now governs automatic context loading as well as `glob`,
+  `grep`, and `ls`, so an ignored file is never injected into the system
+  prompt and the report says why
+- Plugin capability API: `ctx.exec()` (no shell, bounded output, timeout) and
+  `ctx.fetch()` (requires `network: true`, accepts only http/https), plus
+  typed `ExecOptions` and `ExecResult`
+- Plugin permission preflight. `harmus plugins validate`, `list`, and session
+  startup read the entry module and reject undeclared shell, network, or
+  filesystem-write use with the missing permission named. Plugin runtime
+  failures become failed tool results rather than crashing the agent
+- `examples/plugins/http-get`, a complete network plugin with a declared
+  permission and a bounded response body
+- TUI wrapping by terminal cells: CJK and emoji count as two cells, combining
+  marks as zero, and a wide character is never split. Width clamps to one
+  cell so narrow terminals still make progress
+- `security::contains_path` for canonicalized workspace containment, with
+  regression tests for symlink and dangling-symlink escapes
+- [docs/troubleshooting.md](docs/troubleshooting.md) and
+  [docs/releases/v0.7.0-audit.md](docs/releases/v0.7.0-audit.md)
+
+### Changed
+
+- `load_context_files` delegates to `load_context_report`, so the CLI, RPC,
+  and the prompt builder cannot disagree about what was loaded
+- Plugin permissions are enforced by the runtime; `shell` and `network` are no
+  longer declaration-only
+- Plugin SDK and package versions are 0.7.0. No JSON-RPC method was removed or
+  renamed; `context.load` returns a richer object that still includes the
+  file list
+
+### Fixed
+
+- A response cut off by the token limit is no longer treated as a completed
+  turn, and `finish_reason: "max_tokens"` is recognized alongside `"length"`
+- An OpenAI-compatible `finish_reason: "content_filter"` is reported as an
+  error instead of a completed answer
+- A path that escapes the workspace through a symlink, including a dangling
+  link whose target does not exist, is refused after canonicalization
+- Context files listed in `.harmusignore` were still injected into the system
+  prompt; they are now omitted and reported
+- Very narrow terminals wrapped at a minimum of eight cells and overflowed;
+  wrapping now degrades to one cell, and the footer collapses as height
+  shrinks
+- Wide characters shifted the right edge because wrapping counted characters
+  instead of display cells
+
+### Security
+
+- Workspace containment checks canonicalize the resolved path and compare it
+  with the canonical root, closing symlink boundary bypasses
+- Plugin `shell`, `network`, and filesystem capabilities are checked at load
+  time and at call time; the docs state clearly that this is a guard rail,
+  not a sandbox
+
 ## [0.6.0] - 2026-12-24
 
 ### Added

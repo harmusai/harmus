@@ -95,8 +95,12 @@ fn message_to_openai(m: &crate::types::Message) -> Value {
             {
                 Value::Array(tool_results)
             } else {
-                let mut v = vec![json!({ "role": "user", "content": text })];
-                v.extend(tool_results);
+                // Tool results must directly follow the assistant tool calls,
+                // so a text block in the same turn comes after them.
+                let mut v = tool_results;
+                if !text.is_empty() {
+                    v.push(json!({ "role": "user", "content": text }));
+                }
                 Value::Array(v)
             }
         }
@@ -265,20 +269,47 @@ impl Provider for OpenAiCompatibleProvider {
                     crate::security::redact_secrets(message)
                 ));
             }
-            if v.pointer("/choices/0/finish_reason")
+            if let Some(reason) = v
+                .pointer("/choices/0/finish_reason")
                 .and_then(Value::as_str)
-                .is_some_and(|reason| !reason.is_empty())
+                .filter(|reason| !reason.is_empty())
             {
                 finished = true;
+                if reason == "length" || reason == "max_tokens" {
+                    turn.truncated = true;
+                }
+                if reason == "content_filter" {
+                    return Err(
+                        "the provider blocked the response (finish_reason content_filter); revise the prompt and retry"
+                            .into(),
+                    );
+                }
             }
             let delta = v
                 .pointer("/choices/0/delta")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                if !text.is_empty() {
-                    turn.text.push_str(text);
-                    emit(StreamEvent::TextDelta(text.to_string()));
+            if let Some(text) = delta.get("content") {
+                // Some OpenAI-compatible servers stream content as an array
+                // of parts instead of a plain string.
+                let text = match text {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Array(parts) => {
+                        let joined: String = parts
+                            .iter()
+                            .filter_map(|part| {
+                                part.get("text")
+                                    .and_then(Value::as_str)
+                                    .or_else(|| part.as_str())
+                            })
+                            .collect();
+                        Some(joined)
+                    }
+                    _ => None,
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    turn.text.push_str(&text);
+                    emit(StreamEvent::TextDelta(text));
                 }
             }
             if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
@@ -503,6 +534,18 @@ mod tests {
     }
 
     #[test]
+    fn max_tokens_is_treated_as_truncation() {
+        let body = sse_body(&[
+            json!({"choices": [{"delta": {"content": "half"}}]}),
+            json!({"choices": [{"finish_reason": "max_tokens"}]}),
+        ]);
+        let provider = provider(serve_n(vec![(200, body)]));
+        let turn = chat(&provider).unwrap();
+        assert_eq!(turn.text, "half");
+        assert!(turn.truncated);
+    }
+
+    #[test]
     fn transient_server_errors_are_retried() {
         let ok = sse_body(&[
             json!({"choices": [{"delta": {"content": "ok"}}]}),
@@ -529,6 +572,25 @@ mod tests {
         assert_eq!(array[0]["role"], "tool");
         assert_eq!(array[0]["tool_call_id"], "call-1");
         assert!(array[0].get("is_error").is_none());
+    }
+
+    #[test]
+    fn tool_results_precede_a_text_nudge_in_the_same_turn() {
+        let message = crate::types::Message::user_blocks(vec![
+            ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(),
+                name: "read".into(),
+                content: "contents".into(),
+                is_error: Some(false),
+            },
+            ContentBlock::text("continue"),
+        ]);
+        let value = message_to_openai(&message);
+        let array = value.as_array().unwrap();
+        assert_eq!(array.len(), 2);
+        assert_eq!(array[0]["role"], "tool");
+        assert_eq!(array[1]["role"], "user");
+        assert_eq!(array[1]["content"], "continue");
     }
 
     #[test]

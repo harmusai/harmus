@@ -28,21 +28,69 @@ function flag(args: string[], name: string): string | undefined {
         return i >= 0 ? args[i + 1] : undefined;
 }
 
+interface ContextFileEntry {
+        path: string;
+        role: string;
+        bytes: number;
+        tokens: number;
+}
+
+interface OmittedEntry {
+        path: string;
+        role: string;
+        reason: string;
+}
+
+interface ContextLoadResult {
+        files: ContextFileEntry[];
+        omitted?: OmittedEntry[];
+        totalBytes?: number;
+        totalTokens?: number;
+        budgetTokens?: number;
+        budgetPercent?: number | null;
+}
+
 export async function cmdContext(args: string[]): Promise<number> {
         const cwd = flag(args, "--cwd") ?? process.cwd();
         const bridge = new CoreBridge(findCore(), cwd);
         await bridge.start();
-        const result = await bridge.request("context.load", { cwd });
+        const result: ContextLoadResult = await bridge.request("context.load", { cwd });
         await bridge.shutdown();
 
-        const files: Array<{ path: string; role: string }> = result.files ?? [];
+        const files = result.files ?? [];
+        const omitted = result.omitted ?? [];
+        if (args.includes("--json")) {
+                console.log(JSON.stringify({ cwd, ...result }, null, 2));
+                return 0;
+        }
+
         console.log(bold(`markdown context for ${cwd}`));
         if (files.length === 0) {
                 console.log(dim("  (none — create harmus.md, or run `harmus init`)"));
-                return 0;
+        } else {
+                for (const f of files) {
+                        console.log(
+                                `  ${accent(f.role.padEnd(14))} ${String(f.tokens).padStart(7)} tok  ${String(f.bytes).padStart(8)} B  ${f.path}`,
+                        );
+                }
+                const total = result.totalTokens ?? files.reduce((sum, f) => sum + f.tokens, 0);
+                const budget = result.budgetTokens ?? 0;
+                if (budget > 0) {
+                        const percent = result.budgetPercent ?? (total / budget) * 100;
+                        console.log(
+                                dim(
+                                        `  total: ~${total} tokens (${percent.toFixed(1)}% of a ${budget} token window)`,
+                                ),
+                        );
+                } else {
+                        console.log(dim(`  total: ~${total} tokens (context window unknown)`));
+                }
         }
-        for (const f of files) {
-                console.log(`  ${accent(f.role.padEnd(14))} ${f.path}`);
+        if (omitted.length > 0) {
+                console.log(bold("omitted"));
+                for (const o of omitted) {
+                        console.log(`  ${red(o.role.padEnd(14))} ${o.path} — ${o.reason}`);
+                }
         }
         if (args.includes("--render")) {
                 for (const f of files) {

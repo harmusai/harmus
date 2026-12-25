@@ -1,0 +1,9 @@
+{
+  "name": "harmus-plugin-http-get",
+  "private": true,
+  "type": "module",
+  "main": "index.ts",
+  "dependencies": {
+    "@harmusai/harmus-plugin-sdk": "workspace:0.7.0"
+  }
+}

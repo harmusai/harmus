@@ -800,6 +800,7 @@ mod tests {
             let mut turns = self.turns.lock().unwrap();
             if turns.is_empty() {
                 return Ok(AssistantTurn {
+                    truncated: false,
                     text: "done".into(),
                     tool_calls: vec![],
                     usage: Usage::default(),
@@ -1009,6 +1010,7 @@ mod tests {
         let (dir, session, config) = setup();
         let provider = ScriptedProvider::new(vec![
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![crate::types::ToolCall::new(
                     "c1",
@@ -1018,11 +1020,13 @@ mod tests {
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: "wrote one".into(),
                 tool_calls: vec![],
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: String::new(),
                 tool_calls: vec![crate::types::ToolCall::new(
                     "c2",
@@ -1032,6 +1036,7 @@ mod tests {
                 usage: Usage::default(),
             },
             AssistantTurn {
+                truncated: false,
                 text: "wrote two".into(),
                 tool_calls: vec![],
                 usage: Usage::default(),

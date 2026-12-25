@@ -2165,7 +2165,7 @@ fn task_detail(st: &AppState, width: u16) -> Option<String> {
 }
 
 fn content_width(st: &AppState) -> usize {
-    st.footer.terminal_size().0.saturating_sub(2).max(16) as usize
+    st.footer.terminal_size().0.saturating_sub(2).max(1) as usize
 }
 
 fn visible_rows(st: &AppState) -> usize {

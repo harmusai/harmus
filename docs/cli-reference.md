@@ -18,7 +18,7 @@ harmus [command] [flags] [args]
 | `plan <prompt>` | structured plan without modifying files |
 | `models [filter]` | model catalog grouped by provider; `local` subcommand filters local |
 | `init` | scaffold `harmus.md`, `.harmus/`, `.harmusignore` |
-| `context` | list loaded markdown files with roles (`--render` prints them) |
+| `context` | explain loaded markdown: roles, bytes, tokens, budget, omissions (`--render`, `--json`) |
 | `sessions` | `list`, `show <id>`, `search <query>`, `resume <id>`, `rename <id> <name>`, `delete <id>`, `stats <id>` |
 | `plugins` | `list`, `info <name>`, `enable/disable <name>`, `validate [name]`, `config <name> [json]`, `create <name>`, `run <cmd> -- [args]` |
 | `config` | show merged config; `get <key>`; `set <key> <value> [--global]` |
@@ -277,7 +277,7 @@ harmus-core autonomy [--json]
 harmus-core git [status|diff|summary] [--cwd dir]
 harmus-core models [--provider id]
 harmus-core tools
-harmus-core context [--cwd dir] [--render]
+harmus-core context [--cwd dir] [--render] [--json]
 harmus-core sessions [list|show|search|rename|delete] [--cwd dir]
 harmus-core doctor
 harmus-core version

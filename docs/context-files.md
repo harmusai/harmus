@@ -43,9 +43,29 @@ the model can cite where each instruction came from.
 Inspect exactly what loads:
 
 ```sh
-harmus context             # list with roles
+harmus context             # roles, bytes, estimated tokens, omissions
 harmus context --render    # print the rendered system-prompt section
+harmus context --json      # machine-readable report
 ```
+
+The report shows, for every loaded file, its role, byte size, and estimated
+token cost, plus the total against the active model's context window when it
+is known. Files that looked like context but were not loaded are listed with
+a reason:
+
+- `ignored by .harmusignore` — the user excluded it
+- `empty` — the file has no non-whitespace content
+- `cannot read: …` — permissions or encoding prevented loading
+
+`.harmusignore` is now applied to context loading as well as to the discovery
+tools. A file you ignore is never injected into the system prompt, and the
+report says so instead of silently dropping it. Ignoring a file does not
+block an explicit `read`/`edit`/`write` of that path.
+
+The token figure is an estimate (`characters / 4` rounded up, the same
+estimate used for compaction), not a provider tokenizer count. It is shown so
+you can see when context is crowding out conversation; the loader does not
+silently truncate a file to fit.
 
 ## Priority
 

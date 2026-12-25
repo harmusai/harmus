@@ -250,6 +250,12 @@ impl Provider for AnthropicProvider {
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
                     turn.usage.output_tokens = usage;
+                    if v.pointer("/delta/stop_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| reason == "max_tokens")
+                    {
+                        turn.truncated = true;
+                    }
                 }
                 "message_stop" => {
                     finished = true;

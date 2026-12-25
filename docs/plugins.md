@@ -103,10 +103,38 @@ loaded into a session. Disabled plugins live in `.harmus/plugins.json`:
 Configuration is exposed to tools as `ctx.config`. `ctx.resolvePath()`
 resolves a path and throws when it escapes the workspace or violates the
 plugin's `filesystem` permission. The default permissions are workspace
-filesystem access, no shell, and no network. `filesystem` is enforced by
-`resolvePath`; `shell` and `network` are declared intent, surfaced by
-`harmus plugins info` (plugins run in the host process, so review plugin
-code before enabling it).
+filesystem access, no shell, and no network.
+
+Permissions are enforced by the runtime, not just documented:
+
+- `ctx.resolvePath()` refuses `filesystem: "none"` and paths outside the
+  workspace.
+- `ctx.exec()` refuses to start a process unless `shell: true`; it runs
+  without a shell, caps output at 1 MB, and times out after 30 seconds
+  (configurable up to 5 minutes).
+- `ctx.fetch()` refuses to make a request unless `network: true`, and only
+  accepts `http://` and `https://` URLs, so `file://` cannot be used to read
+  the local filesystem.
+- At load time, `harmus plugins validate` and session startup statically
+  check the entry module. A plugin that imports `node:child_process`, calls
+  `fetch`, or uses filesystem write APIs without the matching permission is
+  rejected with an error naming the missing permission. This is a guard rail
+  against accidental capability use, not a sandbox: plugins still run in the
+  host process, so review code before installing one. Dynamic imports and
+  string evaluation are outside the static check.
+
+`ctx.exec()` and `ctx.fetch()` are the supported capability APIs:
+
+```ts
+const run = await ctx.exec("git", ["status", "--short"], { timeoutMs: 10_000 });
+if (run.code !== 0) return { output: run.stderr, error: true };
+const response = await ctx.fetch("https://example.com", { headers: { accept: "text/plain" } });
+return { output: `${response.status}\n${await response.text()}` };
+```
+
+`examples/plugins/http-get` is a complete network example. It declares
+`{ filesystem: "none", shell: false, network: true }`, bounds the response
+body, and is rejected if the `network` declaration is removed.
 
 `harmus plugins create` writes a working skeleton (tool + command +
 hooks) that imports the SDK. Local plugins get a `node_modules` link to
@@ -145,6 +173,10 @@ export interface ToolContext {
 	config: Record<string, unknown>;
 	permissions: Required<PluginPermissions>;
 	resolvePath(path: string): string;
+	exec(command: string, args?: string[], options?: { cwd?: string; timeoutMs?: number }):
+		Promise<{ code: number; stdout: string; stderr: string }>;
+	fetch(url: string, init?: { method?: string; headers?: Record<string, string>; body?: string }):
+		Promise<{ ok: boolean; status: number; text(): Promise<string>; json(): Promise<unknown> }>;
 }
 
 export interface CommandDefinition {

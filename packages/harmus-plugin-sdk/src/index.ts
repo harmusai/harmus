@@ -31,7 +31,7 @@
  * ```
  */
 
-export const SDK_VERSION = "0.6.0";
+export const SDK_VERSION = "0.7.0";
 export const HARMUS_PRODUCT = "Harmus";
 export const HARMUS_VENDOR = "Harmus";
 
@@ -56,6 +56,36 @@ export interface PluginPermissions {
 /** Plugin configuration supplied by `.harmus/plugins.json`. */
 export type PluginConfig = Record<string, unknown>;
 
+/** Options for `ctx.exec`. */
+export interface ExecOptions {
+	/** Working directory; defaults to the session cwd and must stay inside the workspace. */
+	cwd?: string;
+	/** Kill the process after this many milliseconds (default 30000). */
+	timeoutMs?: number;
+}
+
+/** Result of `ctx.exec`. */
+export interface ExecResult {
+	code: number;
+	stdout: string;
+	stderr: string;
+}
+
+/** Minimal request shape for `ctx.fetch` (no DOM types required). */
+export interface PluginFetchInit {
+	method?: string;
+	headers?: Record<string, string>;
+	body?: string;
+}
+
+/** Minimal response shape for `ctx.fetch`. */
+export interface PluginFetchResponse {
+	ok: boolean;
+	status: number;
+	text(): Promise<string>;
+	json(): Promise<unknown>;
+}
+
 /** Context passed to a tool execution. */
 export interface ToolContext {
 	/** Working directory of the session. */
@@ -75,6 +105,16 @@ export interface ToolContext {
 	 * filesystem permission. Throws when the path is not allowed.
 	 */
 	resolvePath(path: string): string;
+	/**
+	 * Run a process without a shell. Throws unless the plugin declared
+	 * `permissions.shell: true`.
+	 */
+	exec(command: string, args?: string[], options?: ExecOptions): Promise<ExecResult>;
+	/**
+	 * Fetch a URL. Throws unless the plugin declared
+	 * `permissions.network: true`.
+	 */
+	fetch(url: string, init?: PluginFetchInit): Promise<PluginFetchResponse>;
 }
 
 /** Result of a tool execution. */

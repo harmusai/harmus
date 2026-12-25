@@ -6,7 +6,7 @@ mod cli_extra;
 
 use harmus_core::agent::{provider_for, run_planning_turn, run_turn, AgentEvent, AgentHooks};
 use harmus_core::config::{instantiate, Config, ResolvedModel, TaskKind};
-use harmus_core::context::{load_context_files, render_context};
+use harmus_core::context::{load_context_files, load_context_report, render_context};
 use harmus_core::session::{Session, SessionSummary};
 use harmus_core::system::build_system_prompt_for;
 use harmus_core::types::StreamEvent;
@@ -871,23 +871,82 @@ fn cmd_tools() -> i32 {
 
 fn cmd_context(args: &[String]) -> i32 {
     let cwd = harmus_core::util::absolute(&cwd_arg(args));
-    let files = load_context_files(&cwd);
-    if files.is_empty() {
-        println!("(no markdown context files found)");
-        println!("  create harmus.md — or run `harmus init` from the TypeScript CLI");
+    let config = Config::load(&cwd);
+    let budget = config
+        .resolve_task_model(TaskKind::Implementation, None)
+        .ok()
+        .map(|resolved| config.context_window_for(&resolved))
+        .unwrap_or(0);
+    let report = load_context_report(&cwd, budget);
+    if has_flag(args, "--json") {
+        let files: Vec<serde_json::Value> = report
+            .files
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": f.path.to_string_lossy(),
+                    "role": f.role,
+                    "bytes": f.bytes(),
+                    "tokens": f.tokens(),
+                })
+            })
+            .collect();
+        let omitted: Vec<serde_json::Value> = report
+            .omitted
+            .iter()
+            .map(
+                |o| json!({ "path": o.path.to_string_lossy(), "role": o.role, "reason": o.reason }),
+            )
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "cwd": cwd,
+                "files": files,
+                "omitted": omitted,
+                "totalBytes": report.total_bytes,
+                "totalTokens": report.total_tokens,
+                "budgetTokens": report.budget_tokens,
+                "budgetPercent": report.budget_percent(),
+            }))
+            .unwrap_or_else(|_| "{}".into())
+        );
         return 0;
     }
-    println!("MARKDOWN CONTEXT FILES for {}", cwd.display());
-    for f in files.iter() {
-        println!(
-            "  [{:>7}] {} ({} bytes)",
-            f.role,
-            f.path.display(),
-            f.content.len()
-        );
+    if report.files.is_empty() {
+        println!("(no markdown context files found)");
+        println!("  create harmus.md — or run `harmus init` from the TypeScript CLI");
+    } else {
+        println!("MARKDOWN CONTEXT FILES for {}", cwd.display());
+        println!("  {:>8} {:>8}  {:<14} PATH", "BYTES", "~TOKENS", "ROLE");
+        for f in report.files.iter() {
+            println!(
+                "  {:>8} {:>8}  {:<14} {}",
+                format_size(f.bytes() as u64),
+                f.tokens(),
+                f.role,
+                f.path.display()
+            );
+        }
+        match report.budget_percent() {
+            Some(percent) => println!(
+                "\n  total: {} bytes, ~{} tokens ({:.1}% of a {} token window)",
+                report.total_bytes, report.total_tokens, percent, report.budget_tokens
+            ),
+            None => println!(
+                "\n  total: {} bytes, ~{} tokens (context window unknown)",
+                report.total_bytes, report.total_tokens
+            ),
+        }
+    }
+    if !report.omitted.is_empty() {
+        println!("\nOMITTED");
+        for o in &report.omitted {
+            println!("  {} ({}) — {}", o.path.display(), o.role, o.reason);
+        }
     }
     if has_flag(args, "--render") {
-        println!("\n--- rendered ---\n{}", render_context(&files));
+        println!("\n--- rendered ---\n{}", render_context(&report.files));
     }
     0
 }

@@ -63,8 +63,9 @@ Reports we are especially interested in:
 ## Security considerations for users
 
 - **Review commands.** Keep `confirmBash` enabled in `.harmus/settings.json` when working with untrusted repositories or models.
-- **Protect secrets.** Add sensitive paths to `.harmusignore` so they stay out of search tools, and avoid committing `.harmus/sessions/`, which contains full transcripts.
-- **Trust your plugins.** Plugins run as TypeScript on Bun with your user's permissions. Only install plugins you have reviewed.
+- **Protect secrets.** Add sensitive paths to `.harmusignore` so they stay out of search tools and out of automatically loaded context, and avoid committing `.harmus/sessions/`, which contains full transcripts.
+- **Trust your plugins.** Plugins run as TypeScript on Bun with your user's permissions. Only install plugins you have reviewed. Harmus enforces declared `filesystem`, `shell`, and `network` permissions at runtime (`ctx.resolvePath`, `ctx.exec`, `ctx.fetch`) and rejects an entry module that uses those capabilities without declaring them, but this is a static guard rail, not a sandbox: code reached through dynamic imports or evaluation is not inspected.
+- **Stay inside the workspace.** Tool paths are resolved and canonicalized, and a path that escapes the workspace through a symlink is refused — including a dangling symlink whose target does not exist yet. Set `workspace.allowOutside` only when you intend to let the agent work outside the project.
 - **Inspect before piping to a shell.** You can read [`install.sh`](install.sh) and [`install.ps1`](install.ps1) before running them.
 - **Mind context files.** Markdown files loaded into the system prompt (`harmus.md`, `AGENTS.md`, and others) influence the agent. Review them in repositories you did not write, using `harmus context`.
 - **Keep autonomy conservative.** `supervised` (the default) asks before destructive commands and always before publishing. `assisted` asks before every change; `trusted` still asks before publishing. Check the active policy with `harmus autonomy` and see [docs/autonomy.md](docs/autonomy.md).
