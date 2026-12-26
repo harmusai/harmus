@@ -5,6 +5,6 @@
 	"main": "index.ts",
 	"keywords": ["harmus-plugin"],
 	"dependencies": {
-		"@harmusai/harmus-plugin-sdk": "workspace:0.8.0"
+		"@fumaly/harmus-plugin-sdk": "workspace:0.8.0"
 	}
 }

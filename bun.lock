@@ -10,24 +10,24 @@
       },
     },
     "packages/harmus": {
-      "name": "@harmusai/harmus",
+      "name": "@fumaly/harmus",
       "version": "0.8.0",
       "bin": {
         "harmus": "src/bin.ts",
       },
       "dependencies": {
-        "@harmusai/harmus-plugin-sdk": "workspace:0.8.0",
+        "@fumaly/harmus-plugin-sdk": "workspace:0.8.0",
       },
     },
     "packages/harmus-plugin-sdk": {
-      "name": "@harmusai/harmus-plugin-sdk",
+      "name": "@fumaly/harmus-plugin-sdk",
       "version": "0.8.0",
     },
   },
   "packages": {
-    "@harmusai/harmus": ["@harmusai/harmus@workspace:packages/harmus"],
+    "@fumaly/harmus": ["@fumaly/harmus@workspace:packages/harmus"],
 
-    "@harmusai/harmus-plugin-sdk": ["@harmusai/harmus-plugin-sdk@workspace:packages/harmus-plugin-sdk"],
+    "@fumaly/harmus-plugin-sdk": ["@fumaly/harmus-plugin-sdk@workspace:packages/harmus-plugin-sdk"],
 
     "@types/node": ["@types/node@26.6.12", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-h66s0eBOU3ft10iH445vz5xkINr7pxStqYUwrKDsTPlSFX8cpr95NvPL7//EXRZSWHAS5lhQMp+sRWO5a3teXg=="],
 

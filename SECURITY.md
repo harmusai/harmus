@@ -17,7 +17,7 @@ Security fixes are applied to the latest release on the `main` branch. Please re
 
 Report privately through GitHub's private vulnerability reporting:
 
-1. Go to the [Security tab](https://github.com/harmusai/harmus/security) of the repository.
+1. Go to the [Security tab](https://github.com/Fumaly/harmus/security) of the repository.
 2. Select **Report a vulnerability**.
 3. Include as much detail as you can (see below).
 

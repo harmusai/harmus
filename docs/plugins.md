@@ -4,13 +4,13 @@ Harmus plugins are TypeScript modules that run on Bun and extend the agent
 with **tools the model calls**, **commands you run**, and **hooks that
 observe everything**.
 
-The Plugin Development SDK is `@harmusai/harmus-plugin-sdk` — in this
+The Plugin Development SDK is `@fumaly/harmus-plugin-sdk` — in this
 repository at `packages/harmus-plugin-sdk`.
 
 ## A complete plugin
 
 ```ts
-import { definePlugin, defineTool, defineCommand, textOutput } from "@harmusai/harmus-plugin-sdk";
+import { definePlugin, defineTool, defineCommand, textOutput } from "@fumaly/harmus-plugin-sdk";
 
 const wordCount = defineTool({
 	name: "word_count",

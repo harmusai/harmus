@@ -31,7 +31,7 @@ Read [docs/architecture.md](docs/architecture.md) first if you are touching the 
 **Prerequisites:** [Bun](https://bun.sh), the [Rust toolchain](https://rustup.rs), and Git.
 
 ```sh
-git clone https://github.com/harmusai/harmus && cd harmus
+git clone https://github.com/Fumaly/harmus && cd harmus
 bun install                                  # TypeScript dependencies
 sh scripts/fetch-opentui-native.sh           # OpenTUI native library
 cd crates && cargo build && cargo test       # Rust core
@@ -117,7 +117,7 @@ A maintainer will review your PR. Expect feedback; it is part of the process. Pl
 ## Contributing a plugin
 
 1. Scaffold with `harmus plugins create my-plugin`
-2. Build on `@harmusai/harmus-plugin-sdk` (see [docs/plugins.md](docs/plugins.md))
+2. Build on `@fumaly/harmus-plugin-sdk` (see [docs/plugins.md](docs/plugins.md))
 3. For an example to be included in this repo, place it under `examples/plugins/<name>/` with its own README
 
 ## Reporting bugs

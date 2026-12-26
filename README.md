@@ -23,20 +23,20 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/plugins-TypeScript-3178c6.svg" />
 </p>
 
-Harmus is an independent project.
+Harmus is a Fumaly project.
 
 ## Install
 
 **Linux / macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Fumaly/harmus/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Fumaly/harmus/main/install.ps1 | iex
 ```
 
 Both installers set up Bun, then use checksum-verified prebuilt binaries from
@@ -60,7 +60,7 @@ sh install.sh --prebuilt        # fail instead of falling back
 <br />
 
 ```sh
-git clone https://github.com/harmusai/harmus
+git clone https://github.com/Fumaly/harmus
 cd harmus
 sh install.sh --src "$(pwd)"   # build in place
 ```
@@ -268,7 +268,7 @@ Plugins are TypeScript modules that run on Bun. A plugin can contribute:
 - **Hooks** that observe every event and session start
 
 ```ts
-import { definePlugin, defineTool } from "@harmusai/harmus-plugin-sdk";
+import { definePlugin, defineTool } from "@fumaly/harmus-plugin-sdk";
 
 const wordCount = defineTool({
   name: "word_count",
@@ -382,7 +382,7 @@ More detail, including terminal recovery commands, is in
 ## Development
 
 ```sh
-git clone https://github.com/harmusai/harmus && cd harmus
+git clone https://github.com/Fumaly/harmus && cd harmus
 bun install                                  # TypeScript dependencies
 sh scripts/fetch-opentui-native.sh           # OpenTUI native library
 cd crates && cargo build && cargo test       # Rust core tests
@@ -397,8 +397,8 @@ bun packages/harmus/src/bin.ts ask "read package.json and summarize" --model moc
 
 ## License
 
-MIT © 2026 Harmus.
+MIT © 2026 Fumaly.
 
 The OpenTUI native library brings its own licenses (MIT, plus LGPL-2.1-or-later for its FFmpeg part). See the notices shipped inside `crates/opentui-native/` after fetching, and [docs/architecture.md](docs/architecture.md).
 
-Harmus is an independent project. It is not affiliated with, endorsed by, or derived in any operational way from any other agent vendor.
+Harmus is a Fumaly project. It is not affiliated with, endorsed by, or derived in any operational way from any other agent vendor.

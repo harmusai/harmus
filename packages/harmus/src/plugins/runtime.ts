@@ -19,7 +19,7 @@ import type {
 	PluginFetchResponse,
 	PluginPermissions,
 	ToolContext,
-} from "@harmusai/harmus-plugin-sdk";
+} from "@fumaly/harmus-plugin-sdk";
 import type { LoadedPlugin } from "./loader.ts";
 import { BUILTIN_TOOL_NAMES } from "./loader.ts";
 import { resolve, sep } from "node:path";
@@ -322,6 +322,6 @@ export function bindToBridge(bridge: CoreBridge, runtime: PluginRuntime, session
 		bridge.registerExternalTool(spec, executor);
 	}
 	bridge.onEvent((event) => {
-		void runtime.handleEvent(event as unknown as import("@harmusai/harmus-plugin-sdk").CoreEvent);
+		void runtime.handleEvent(event as unknown as import("@fumaly/harmus-plugin-sdk").CoreEvent);
 	});
 }

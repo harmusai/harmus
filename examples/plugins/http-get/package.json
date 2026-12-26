@@ -4,6 +4,6 @@
   "type": "module",
   "main": "index.ts",
   "dependencies": {
-    "@harmusai/harmus-plugin-sdk": "workspace:0.8.0"
+    "@fumaly/harmus-plugin-sdk": "workspace:0.8.0"
   }
 }

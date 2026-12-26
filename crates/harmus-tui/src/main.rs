@@ -2,7 +2,7 @@
 //!
 //! A split-footer transcript with markdown rendering, syntax highlighting,
 //! collapsible tool output, streaming status, input history, multiline
-//! input, and session management. Harmus is an independent project.
+//! input, and session management. Harmus is a Fumaly project.
 //!
 //! The event loop never blocks on agent work. Agent turns, verification,
 //! compaction, review, and repository inspection run on worker threads and

@@ -4,7 +4,7 @@
 	"type": "module",
 	"workspaces": ["packages/*"],
 	"scripts": {
-		"build": "bun run --filter='@harmusai/harmus' typecheck",
+		"build": "bun run --filter='@fumaly/harmus' typecheck",
 		"test": "bun test",
 		"harmus": "bun packages/harmus/src/bin.ts"
 	},

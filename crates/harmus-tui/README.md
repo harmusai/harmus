@@ -43,4 +43,4 @@ harmus-tui "explain this repository"          # with an initial prompt
 | `/status` | session, model, token totals |
 | `/clear`, `/help`, `/quit` | the obvious |
 
-Harmus is an independent project.
+Harmus is a Fumaly project.

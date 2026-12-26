@@ -18,7 +18,7 @@ upstream coding-agent package and rebuilt in Rust.
 | RPC layer / modes | `src/rpc.rs` — JSON-RPC 2.0 over stdio with bidirectional tool calls |
 
 Rebuilt from scratch in Rust for Harmus: no upstream code, no upstream
-assets, no upstream branding. Harmus is an independent project.
+assets, no upstream branding. Harmus is a Fumaly project.
 
 ## Layout
 

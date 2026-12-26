@@ -96,6 +96,9 @@ audit.
   marked `[denied]` so the policy is visible
 - `harmus agents` reports the effective configuration rather than only the
   built-in defaults
+- Rebranded the `harmusai` GitHub organization to `Fumaly`. Repository URLs,
+  installers, and the npm scope (`@fumaly/harmus`,
+  `@fumaly/harmus-plugin-sdk`) now use the new organization
 
 ### Fixed
 
@@ -669,7 +672,7 @@ Initial release.
 
 **Plugins**
 - Plugin runtime on Bun supporting tools, commands, and hooks
-- Plugin Development SDK (`@harmusai/harmus-plugin-sdk`) with `definePlugin` and `defineTool`
+- Plugin Development SDK (`@fumaly/harmus-plugin-sdk`) with `definePlugin` and `defineTool`
 - `harmus plugins create` scaffolding
 - Example plugin: `examples/plugins/word-count`
 
@@ -681,4 +684,4 @@ Initial release.
 - README, architecture, models, context files, plugins, and CLI reference guides
 - `SECURITY.md`, `CONTRIBUTING.md`, and `AGENTS.md`
 
-[0.1.0]: https://github.com/harmusai/harmus/releases/tag/v0.1.0
+[0.1.0]: https://github.com/Fumaly/harmus/releases/tag/v0.1.0

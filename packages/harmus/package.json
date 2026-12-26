@@ -1,5 +1,5 @@
 {
-	"name": "@harmusai/harmus",
+	"name": "@fumaly/harmus",
 	"version": "0.8.0",
 	"description": "Harmus — a terminal coding agent. Rust core, OpenTUI interface, TypeScript + Bun app layer.",
 	"type": "module",
@@ -16,8 +16,8 @@
 	},
 	"keywords": ["harmus", "coding-agent", "cli", "tui", "ai"],
 	"license": "MIT",
-	"repository": "https://github.com/harmusai/harmus",
+	"repository": "https://github.com/Fumaly/harmus",
 	"dependencies": {
-		"@harmusai/harmus-plugin-sdk": "workspace:0.8.0"
+		"@fumaly/harmus-plugin-sdk": "workspace:0.8.0"
 	}
 }

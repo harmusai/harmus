@@ -1,5 +1,5 @@
 /**
- * Public exports of the `@harmusai/harmus` package: the CoreBridge and
+ * Public exports of the `@fumaly/harmus` package: the CoreBridge and
  * the plugin loader, for hosts that embed the CLI in their own apps.
  */
 

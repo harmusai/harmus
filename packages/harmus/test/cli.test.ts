@@ -56,7 +56,7 @@ describe("plugin discovery", () => {
 		const dir = tempProject();
 		writePlugin(
 			dir,
-			`import { definePlugin, defineTool } from "@harmusai/harmus-plugin-sdk";
+			`import { definePlugin, defineTool } from "@fumaly/harmus-plugin-sdk";
 			const ping = defineTool({
 				name: "noop_ping",
 				description: "noop",
@@ -139,7 +139,7 @@ describe("plugin validation", () => {
 		const dir = tempProject();
 		writePlugin(
 			dir,
-			`import { definePlugin } from "@harmusai/harmus-plugin-sdk";
+			`import { definePlugin } from "@fumaly/harmus-plugin-sdk";
 			export default definePlugin({
 				name: "noop",
 				version: "0.1.0",
@@ -229,7 +229,7 @@ describe("plugin settings and runtime", () => {
 		const dir = tempProject();
 		writePlugin(
 			dir,
-			`import { definePlugin } from "@harmusai/harmus-plugin-sdk";
+			`import { definePlugin } from "@fumaly/harmus-plugin-sdk";
 			export default definePlugin({ name: "noop", version: "0.1.0" });`,
 		);
 		savePluginSettings(dir, { disabled: ["noop"], config: { noop: { enabled: false } } });
@@ -245,7 +245,7 @@ describe("plugin settings and runtime", () => {
 		const dir = tempProject();
 		writePlugin(
 			dir,
-			`import { definePlugin, defineTool } from "@harmusai/harmus-plugin-sdk";
+			`import { definePlugin, defineTool } from "@fumaly/harmus-plugin-sdk";
 			const cfg = defineTool({
 				name: "cfg_value",
 				description: "returns config",
@@ -344,7 +344,7 @@ describe("plugin permissions", () => {
 		writePlugin(
 			dir,
 			`import { execSync } from "node:child_process";
-			import { definePlugin } from "@harmusai/harmus-plugin-sdk";
+			import { definePlugin } from "@fumaly/harmus-plugin-sdk";
 			export default definePlugin({
 				name: "noop",
 				version: "0.1.0",
