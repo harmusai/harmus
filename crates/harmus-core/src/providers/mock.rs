@@ -51,6 +51,15 @@ impl Provider for MockProvider {
                 default: None,
             },
             ModelInfo {
+                id: "mock/write".into(),
+                provider: "mock".into(),
+                model: "write".into(),
+                name: "write (offline, writes mock_output.txt once)".into(),
+                kind: ProviderKind::Local,
+                context: Some(8192),
+                default: None,
+            },
+            ModelInfo {
                 id: "mock/plan".into(),
                 provider: "mock".into(),
                 model: "plan".into(),
@@ -126,6 +135,22 @@ impl Provider for MockProvider {
                 json!({ "command": "echo hello-from-harmus-mock" }),
             ));
             turn.text = "[mock] running a tool…".into();
+            emit(StreamEvent::TextDelta(turn.text.clone()));
+            turn.usage = crate::types::Usage {
+                input_tokens: 10,
+                output_tokens: 10,
+            };
+            return Ok(turn);
+        }
+        if self.model == "write" && !last_is_tool_result && !last_user_text.trim().is_empty() {
+            // Exercise a write round-trip so orchestration and integration can
+            // be driven end to end without a network model.
+            turn.tool_calls.push(crate::types::ToolCall::new(
+                "mock-write-1",
+                "write",
+                json!({ "path": "mock_output.txt", "content": "written by mock/write\n" }),
+            ));
+            turn.text = "[mock] writing mock_output.txt…".into();
             emit(StreamEvent::TextDelta(turn.text.clone()));
             turn.usage = crate::types::Usage {
                 input_tokens: 10,

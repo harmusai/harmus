@@ -34,6 +34,9 @@ impl Tool for WriteTool {
             Ok(path) => path,
             Err(e) => return ToolResult::err(format!("write: {e}")),
         };
+        if let Err(e) = ctx.ensure_in_scope(&workspace_relative(&ctx.root, &path)) {
+            return ToolResult::err(format!("write: {e}"));
+        }
         if path.is_dir() {
             return ToolResult::err(format!("write: {} is a directory", path.display()));
         }

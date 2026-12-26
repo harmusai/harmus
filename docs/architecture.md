@@ -84,7 +84,7 @@ one JSON object per line.
 | `model.resolve` `{model?}` | what a model id resolves to |
 | `tools.list` | built-in tool specs |
 | `context.load` `{cwd}` | explainable context report: loaded files, sizes, estimated tokens, budget, and omitted files with reasons |
-| `config.get` `{cwd}` | merged configuration |
+| `config.get` `{cwd}` | merged configuration, including per-role agents, workspaces, review gate, and MCP servers |
 | `session.create` `{cwd, model?, tools?}` | new session; `tools` registers plugin tools |
 | `session.resume` `{id}` | reopen a saved session with its history |
 | `session.send` `{sessionId, text, verify?}` | run one request through the loop |
@@ -95,8 +95,14 @@ one JSON object per line.
 | `repo.index` / `repo.symbol` | refresh the incremental index; definitions in one file |
 | `tasks.list` / `tasks.show` | read the persisted task graph |
 | `tasks.cancel` / `tasks.retry` | change task state and persist it |
+| `session.pause` / `session.resume` | hold or continue task scheduling |
+| `session.taskCancel` | cancel one task by id |
+| `session.orchestration` | the last orchestration report |
+| `workspaces.list` / `workspaces.clean` | isolated worktrees and cleanup |
+| `artifacts.list` | structured agent artifacts for a session |
+| `mcp.list` / `mcp.call` | MCP servers, discovered tools, and invocation |
 | `workflows.list` / `workflows.show` | workflow definitions and diagnostics |
-| `agents.list` | subagent roles, modes, and tools |
+| `agents.list` | agent roles with mode, effective model, budgets, and tool set |
 | `skills.list` / `skills.validate` / `skills.setStatus` | skill catalog and lifecycle |
 | `memory.list` / `memory.search` | project memory |
 | `review.run` | read-only code review |
@@ -111,7 +117,9 @@ one JSON object per line.
 **Core → client (notifications):** `harmus/event` carries the agent
 stream — `turn_start`, `text_delta`, `tool_start`, `tool_end`, `usage`,
 `turn_end`, `plan`, `compaction`, `verification`, `subagent`, `task`,
-`workflow`, and `notice`.
+`workflow`, `artifact`, and `notice`. Task events carry `task_started`,
+`task_progress` (turns, tool calls, tokens, elapsed, isolated workspace),
+`task_finished`, `task_blocked`, and `integration` updates.
 
 **Core → client (requests):** when the model calls a *plugin* tool, the
 core sends a `harmus/externalTool` request with `{name, input}` and blocks
@@ -162,16 +170,46 @@ dependencies cannot form cycles, a step cannot start before its dependencies
 complete, and a failed dependency blocks its dependents.
 
 `orchestrator.rs` runs a plan: it selects ready steps, groups non-overlapping
-read-only work up to `subagents.maxParallel`, serializes write roles, enforces
-per-task budgets and deadlines, records every transition, and reports
+read-only work up to `subagents.maxParallel`, serializes write roles unless
+isolated workspaces and parallel writes are both enabled, enforces per-task
+budgets, deadlines, and file scopes, records every transition, and reports
 conflicts when two independent tasks change the same file. `subagent.rs`
-defines the roles (`research`, `planning`, `coding`, `testing`, `review`,
-`debugging`) as tool subsets and model routing over the same agent loop, plus
-the watchdog that cancels a subagent that overruns its deadline.
+defines the eleven roles as tool subsets, limits, and model routing over the
+same agent loop, plus the watchdog that cancels a subagent that overruns its
+deadline.
+
+Four modules support it:
+
+| Module | Responsibility |
+| --- | --- |
+| `artifacts.rs` | Parses and validates the structured facts agents report (`research`, `requirements`, `decision`, `ownership`, `test_result`, `blocker`, `integration`, `review`), stores them per session, and decides whether a result is acceptable evidence |
+| `workspace.rs` | Creates, reopens, lists, and removes git worktree workspaces per task; collects each task's change as a patch with its out-of-scope paths |
+| `integration.rs` | Applies collected changes: rejects invalid patches, overlaps between independent tasks, paths with uncommitted user changes, and out-of-scope writes; verifies afterwards when asked |
+| `routing.rs` | Resolves and validates the model for a role, refuses a model without tool support or with too small a context window, and wraps providers in an ordered failover |
+
+### Concurrency model
+
+Read-only tasks share a batch. Write tasks are isolated per task when
+`workspaces.isolation` allows it, and only then may several run at once
+(`workspaces.parallelWrites`, capped by `maxParallelWrites`). A run with an
+interactive approval gate is serialized, because the gate callback is not
+shareable across threads and Harmus never drops a gate for speed. Provider
+requests are bounded by the batch size, so a run cannot fan out without limit.
+
+Isolation is a git worktree, so a write task cannot reach the user's checkout,
+and its change is a patch that is integrated explicitly. Left-behind worktrees
+from a crash are discovered from disk and `git worktree list`; there is no
+side metadata file to reconcile.
 
 Plans are persisted as `plan` records in the transcript. On resume, steps that
 were running or awaiting approval return to `pending` with an explanatory note
-so an interrupted operation is retried rather than assumed complete.
+so an interrupted operation is retried rather than assumed complete. Completed
+steps are never re-run, and an interrupted step never counts as a result.
+
+`plan.rs` also supports dynamic planning while a run is in flight: tasks can be
+added, removed, re-scoped, re-prioritized, re-linked, retried, or cancelled,
+with dependency cycles and dangling ids rejected. See
+[orchestration.md](orchestration.md) and [workspaces.md](workspaces.md).
 
 ## Workflows
 
@@ -182,6 +220,19 @@ code review, test generation, and documentation. `.harmus/workflows/*.json`
 adds or overrides project workflows. Running one converts it to the same task
 graph above, so scheduling, budgets, retries, conflict detection, and recovery
 are shared rather than reimplemented.
+
+## MCP tools
+
+`mcp.rs` is an MCP client for stdio servers. A configured server is spawned,
+initialized, and asked for its tools; the tools are offered to the agent loop
+alongside plugin tools and built-ins. The call path is the same one plugins
+use — `tools::ExternalTools` — so there is a single external-tool execution
+architecture, one approval gate, one redaction pass, and one place where
+permissions are enforced. Tool arguments are validated against the advertised
+JSON Schema before a request leaves the process, `allowTools`/`denyTools` are
+checked before the server is contacted, and connections live for the session
+so servers are not respawned per turn. Server environment variables and tool
+output pass through secret redaction. See [mcp.md](mcp.md).
 
 ## Skills
 

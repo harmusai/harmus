@@ -581,37 +581,52 @@ pub fn cmd_workflows(args: &[String]) -> i32 {
 }
 
 pub fn cmd_agents(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let profile = |role: harmus_core::subagent::AgentRole| {
+        harmus_core::subagent::RoleProfile::for_config(&config, role)
+    };
     if has_flag(args, "--json") {
         let roles: Vec<Value> = harmus_core::subagent::AgentRole::ALL
             .iter()
             .map(|role| {
+                let effective = profile(*role);
                 json!({
                     "role": role.as_str(),
                     "description": role.description(),
                     "readOnly": role.read_only(),
                     "writesFiles": role.writes_files(),
-                    "tools": role.allowed_tools(),
+                    "tools": effective.tools,
+                    "model": effective.model,
+                    "fallbacks": effective.fallbacks,
+                    "maxSteps": effective.max_steps,
+                    "maxToolCalls": effective.max_tool_calls,
+                    "timeoutSecs": effective.timeout_secs,
+                    "tokenBudget": effective.token_budget,
                 })
             })
             .collect();
         println!("{}", json!({ "agents": roles }));
         return 0;
     }
-    println!("{:<12} {:<10} DESCRIPTION", "ROLE", "MODE");
+    println!("{:<14} {:<10} {:<22} DESCRIPTION", "ROLE", "MODE", "MODEL");
     for role in harmus_core::subagent::AgentRole::ALL {
+        let effective = profile(*role);
         println!(
-            "{:<12} {:<10} {}",
+            "{:<14} {:<10} {:<22} {}",
             role.as_str(),
             if role.read_only() {
                 "read-only"
             } else {
                 "writes"
             },
+            effective
+                .model
+                .clone()
+                .unwrap_or_else(|| "(session model)".to_string()),
             role.description()
         );
     }
-    let cwd = cwd_arg(args);
-    let config = Config::load(&cwd);
     println!(
         "\nDelegation: {} (max {} per turn, {} parallel, {}s timeout)",
         if config.subagents.enabled {
@@ -631,6 +646,234 @@ pub fn cmd_agents(args: &[String]) -> i32 {
             "disabled (subagents.allowImplementation)"
         }
     );
+    println!(
+        "Workspace isolation: {} (parallel writes: {})",
+        config.workspaces.isolation.as_str(),
+        if config.workspaces.parallel_writes {
+            "enabled"
+        } else {
+            "disabled (workspaces.parallelWrites)"
+        }
+    );
+    let review = harmus_core::subagent::RoleProfile::for_config(
+        &config,
+        harmus_core::subagent::AgentRole::Review,
+    );
+    println!(
+        "Review agent: {} (gate: {})",
+        review
+            .model
+            .clone()
+            .unwrap_or_else(|| "(session model)".to_string()),
+        match config.review_gate {
+            harmus_core::review::GatePolicy::Blocking =>
+                "blocking — a critical finding stops integration",
+            harmus_core::review::GatePolicy::Advisory => "advisory — findings are reported only",
+            harmus_core::review::GatePolicy::Off => "off — write tasks are not reviewed",
+        }
+    );
+    println!(
+        "MCP: {}",
+        if !config.mcp.enabled {
+            "disabled (mcp.enabled)".to_string()
+        } else if config.mcp.servers.is_empty() {
+            "enabled, no servers configured".to_string()
+        } else {
+            format!(
+                "enabled, {} server(s): {}",
+                config.mcp.servers.len(),
+                config
+                    .mcp
+                    .servers
+                    .iter()
+                    .map(|server| server.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
+    0
+}
+
+/// `harmus-core workspaces [list|clean] [--json]`
+pub fn cmd_workspaces(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let manager =
+        harmus_core::workspace::WorkspaceManager::new(&config.project_root, config.workspaces.keep);
+    let action = positional(args, &[])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "list".to_string());
+    match action.as_str() {
+        "clean" | "prune" => {
+            let removed = match manager.prune() {
+                Ok(removed) => removed,
+                Err(error) => {
+                    eprintln!("# {error}");
+                    return 1;
+                }
+            };
+            if has_flag(args, "--json") {
+                println!(
+                    "{}",
+                    json!({
+                        "removed": removed.iter().map(|p| p.to_string_lossy().to_string()).collect::<Vec<_>>(),
+                    })
+                );
+            } else if removed.is_empty() {
+                println!("no workspaces to clean");
+            } else {
+                for path in removed {
+                    println!("removed {}", path.display());
+                }
+            }
+            0
+        }
+        "list" => {
+            let available = manager.available();
+            let workspaces = manager.list();
+            if has_flag(args, "--json") {
+                println!(
+                    "{}",
+                    json!({
+                        "available": available,
+                        "isolation": config.workspaces.isolation.as_str(),
+                        "parallelWrites": config.workspaces.parallel_writes,
+                        "maxParallelWrites": config.workspaces.max_parallel_writes,
+                        "workspaces": workspaces,
+                    })
+                );
+                return 0;
+            }
+            println!(
+                "isolation: {} (worktree available: {})",
+                config.workspaces.isolation.as_str(),
+                if available { "yes" } else { "no" }
+            );
+            println!(
+                "parallel writes: {}{}",
+                if config.workspaces.parallel_writes {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                if config.workspaces.parallel_writes && !available {
+                    " — needs a git repository with a commit"
+                } else {
+                    ""
+                }
+            );
+            if workspaces.is_empty() {
+                println!("no isolated workspaces");
+            } else {
+                for workspace in workspaces {
+                    println!(
+                        "{:<16} {:<8} {}{}",
+                        workspace.task_id,
+                        if workspace.registered {
+                            "live"
+                        } else {
+                            "stale"
+                        },
+                        workspace.path.display(),
+                        if workspace.files.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", workspace.files.join(", "))
+                        }
+                    );
+                }
+            }
+            0
+        }
+        other => {
+            eprintln!("workspaces: unknown action `{other}` (list, clean)");
+            2
+        }
+    }
+}
+
+/// `harmus-core mcp [list] [--json]`
+pub fn cmd_mcp(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let action = positional(args, &[])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "list".to_string());
+    if action != "list" {
+        eprintln!("mcp: unknown action `{action}` (list)");
+        return 2;
+    }
+    if !config.mcp.enabled {
+        if has_flag(args, "--json") {
+            println!(
+                "{}",
+                json!({ "enabled": false, "servers": [], "tools": [] })
+            );
+        } else {
+            println!(
+                "MCP is disabled (mcp.enabled = false). Configure servers under `mcp.servers` and enable it explicitly."
+            );
+        }
+        return 0;
+    }
+    let registry = harmus_core::mcp::McpRegistry::from_config(&config, &config.project_root);
+    let (tools, status) = registry.discover();
+    registry.shutdown();
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            json!({ "enabled": true, "servers": status, "tools": tools })
+        );
+    } else {
+        print!(
+            "{}",
+            harmus_core::mcp::render_status(&tools, &status, Some(&registry))
+        );
+    }
+    0
+}
+
+/// `harmus-core artifacts [--session ID] [--json]`
+pub fn cmd_artifacts(args: &[String]) -> i32 {
+    let cwd = cwd_arg(args);
+    let config = Config::load(&cwd);
+    let sessions: Vec<String> = match flag_value(args, "--session") {
+        Some(id) => vec![id],
+        None => harmus_core::session::list_sessions(&config.project_root)
+            .iter()
+            .map(|meta| meta.id.clone())
+            .take(10)
+            .collect(),
+    };
+    let mut boards: Vec<Value> = Vec::new();
+    for id in &sessions {
+        let board = harmus_core::artifacts::ArtifactBoard::for_session(&config.project_root, id);
+        let artifacts = board.all();
+        if artifacts.is_empty() && flag_value(args, "--session").is_none() {
+            continue;
+        }
+        if has_flag(args, "--json") {
+            boards.push(json!({ "session": id, "artifacts": artifacts }));
+        } else {
+            println!("session {id}");
+            for artifact in &artifacts {
+                println!(
+                    "  [{}] {} — {}",
+                    artifact.kind.as_str(),
+                    artifact.task_id,
+                    artifact.title
+                );
+            }
+        }
+    }
+    if has_flag(args, "--json") {
+        println!("{}", json!({ "sessions": boards }));
+    } else if boards.is_empty() && flag_value(args, "--session").is_none() {
+        println!("no artifacts recorded");
+    }
     0
 }
 

@@ -58,7 +58,18 @@ export async function cmdConfig(args: string[]): Promise<number> {
                 .filter((role) => routing[role])
                 .map((role) => `${role}=${routing[role]}`);
         console.log(`  routing      : ${routes.length ? routes.join(", ") : "single model for all roles"}`);
-        console.log(`  subagents    : ${result.subagents?.enabled ? "enabled (experimental)" : "disabled"} · max delegations ${result.subagents?.maxDelegations ?? "?"}`);
+        console.log(`  subagents    : ${result.subagents?.enabled ? "enabled" : "disabled"} · max delegations ${result.subagents?.maxDelegations ?? "?"} · parallel ${result.subagents?.maxParallel ?? "?"}`);
+        const agentOverrides = (result.agents ?? []).filter((a: { model?: string | null }) => a.model);
+        console.log(
+                `  agents       : ${agentOverrides.length ? agentOverrides.map((a: { role: string; model: string }) => `${a.role}=${a.model}`).join(", ") : "all roles use the session model"}`,
+        );
+        console.log(
+                `  workspaces   : isolation ${result.workspaces?.isolation ?? "auto"} · parallel writes ${result.workspaces?.parallelWrites ? "on" : "off"}${result.workspaces?.available === false ? dim(" (needs a git repo with a commit)") : ""}`,
+        );
+        const mcpServers = result.mcp?.servers ?? [];
+        console.log(
+                `  mcp          : ${result.mcp?.enabled ? `enabled · ${mcpServers.length} server(s)` : "disabled"}${mcpServers.length ? ` (${mcpServers.map((s: { name: string }) => s.name).join(", ")})` : ""}`,
+        );
         console.log(`  checkpoints  : ${result.checkpoints === false ? "off" : "on"} · turn timeout ${result.turnTimeout ?? "?"}s`);
         console.log(`\n${bold("providers")}`);
         for (const p of result.providers ?? []) {

@@ -32,6 +32,47 @@ pub fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Run `git` with arguments and a patch on stdin. Used to validate and apply
+/// collected changes without a temporary file.
+pub fn git_stdin(cwd: &Path, args: &[&str], input: &str) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("git")
+        .args(["-c", "core.quotepath=false", "--no-pager"])
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_PAGER", "cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git: cannot run git: {e}"))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        stdin
+            .write_all(input.as_bytes())
+            .map_err(|e| format!("git: cannot write patch: {e}"))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("git: cannot read git output: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(if detail.is_empty() {
+            format!(
+                "git {} failed (exit {:?})",
+                args.join(" "),
+                out.status.code()
+            )
+        } else {
+            detail
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// The repository root for `cwd`, when it is inside a git work tree.
 pub fn repo_root(cwd: &Path) -> Option<PathBuf> {
     let out = git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;

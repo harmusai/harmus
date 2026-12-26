@@ -4,6 +4,144 @@ All notable changes to Harmus are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Nothing yet.
+
+## [0.8.0] - 2026-12-26
+
+Multi-agent orchestration, isolated parallel execution, and external tools.
+See [docs/releases/v0.8.0.md](docs/releases/v0.8.0.md) for testing evidence and
+[docs/releases/v0.8.0-audit.md](docs/releases/v0.8.0-audit.md) for the baseline
+audit.
+
+### Added
+
+- Eleven agent roles over the existing agent loop: `research`, `planning`,
+  `architecture`, `coding`, `frontend`, `backend`, `testing`, `debugging`,
+  `security`, `review`, and `documentation`. Each has its own tool subset,
+  write permission, and default limits; no role reimplements the loop
+- `agents.<role>.*` configuration for model, ordered fallbacks, `maxSteps`,
+  `maxToolCalls`, `timeoutSecs`, `tokenBudget`, and a `tools` allow list that
+  can only narrow a role's tool set, never widen it
+- `artifacts.rs`: structured agent communication. Agents report facts as
+  `harmus-artifact` blocks (`research`, `requirements`, `decision`,
+  `ownership`, `test_result`, `blocker`, `integration`, `review`); they are
+  parsed, validated, persisted per session, streamed as `artifact` events, and
+  exposed through `artifacts.list` and `harmus artifacts`
+- Result validation. A write task that requires a check and runs none is
+  rejected with "no evidence of success"; a write task that changed no files is
+  rejected; a reported `blocker` fails the task; a change outside the declared
+  files is refused. Claims of success are not accepted on the agent's word
+- Ownership conflicts from artifacts: two independent tasks that claim the
+  same file are detected before integration
+- `workspace.rs`: isolated git-worktree workspaces per write task, with
+  creation, reuse, listing, collection as a patch, and removal. Worktrees are
+  discoverable from disk after a crash, so interrupted work is recoverable
+- `workspaces.parallelWrites` with `maxParallelWrites` (default 3, capped at
+  8): bounded concurrent write tasks, each isolated. Off by default
+- `integration.rs`: collect, inspect, detect overlap between independent
+  tasks, refuse paths with uncommitted user changes, refuse out-of-scope
+  writes, dry-run the patch, apply, verify, and report. Nothing is overwritten
+  and a conflict stops that task instead of guessing
+- `routing.rs`: per-role model resolution, capability validation (a model
+  without tool support is refused for a role that needs tools), context-window
+  checks, and an ordered provider fallback chain
+- `review.gate` with `off`, `advisory`, and `blocking`. A blocking finding
+  prevents integration of that task, and the review runs on the actual diff
+  without write tools
+- `mcp.rs`: Model Context Protocol client over stdio. Explicit server
+  configuration, discovery, JSON-Schema argument validation, `allowTools` /
+  `denyTools`, approval gate, per-request timeouts, per-session connection
+  reuse, `secret` redaction, and `mcp.list` / `mcp.call`. MCP tools execute
+  through the existing external-tool path, not a second architecture
+- Dynamic task graphs: add, remove, depend, update, retry, and cancel tasks by
+  stable id while a run is in flight, with cycle and dangling-id rejection
+- Supervision: per-task turn/tool/token/time progress, stall and repeated-failure
+  detection, pause and resume, per-task cancellation, bounded retry with
+  recorded reasons, and a validation list in the orchestration report
+- Orchestration metrics: scheduler, agent, and integration milliseconds, task
+  and batch counts, and observed parallelism, reported to the parent
+- TUI control center: live per-task progress (turns, tools, tokens, elapsed),
+  isolation and integration status, a task board with dependency state, and
+  `/agents`, `/workspaces`, `/artifacts`, `/pause`, `/continue`,
+  `/cancel <task>`
+- CLI: `harmus workspaces [list|clean]`, `harmus artifacts`, `harmus mcp`.
+  `harmus tasks` shows attempts, workspace, integration result, and rejection
+  reasons; `harmus agents` shows effective models, budgets, isolation policy,
+  review gate, and MCP servers
+- JSON-RPC: `session.pause`, `session.resume`, `session.taskCancel`,
+  `session.orchestration`, `workspaces.list`, `workspaces.clean`,
+  `artifacts.list`, `mcp.list`, `mcp.call`, plus `artifact` events and
+  `task_progress` / `task_blocked` / `integration` task events
+- `mock/write` provider for offline end-to-end runs of the write path
+- [docs/workspaces.md](docs/workspaces.md), [docs/mcp.md](docs/mcp.md),
+  [docs/releases/v0.8.0.md](docs/releases/v0.8.0.md), and
+  [docs/releases/v0.8.0-audit.md](docs/releases/v0.8.0-audit.md)
+
+### Changed
+
+- `config.get` now reports per-role agents, workspace isolation, the review
+  gate, and MCP servers, so `harmus config` shows the whole policy
+- Write tasks run in a worktree when one is available, and the change is
+  integrated explicitly instead of being written in place
+- Plan parsing accepts `depends_on` / `dependencies` by id OR position, and
+  reports an unknown id instead of silently dropping the edge
+- Task prompts carry a role-appropriate artifact example instead of one
+  generic example for every role, and the sample is fenced as
+  `harmus-artifact-example` so echo of a prompt is never parsed as a fact
+- MCP connections live for a session instead of being created and killed per
+  turn
+- Denied MCP tools are no longer offered to the model; `harmus mcp` lists them
+  marked `[denied]` so the policy is visible
+- `harmus agents` reports the effective configuration rather than only the
+  built-in defaults
+
+### Fixed
+
+- An agent echoing its own task prompt fabricated artifacts, including a
+  `blocker` that failed the task that reported it; prompt samples are now
+  inert and a regression test covers it
+- A write task that produced no diff was reported as delivered; it is now
+  rejected
+- The TUI task board kept saying `Workflow: … (running)` after a run finished;
+  it now derives `finished` / `incomplete` from the board
+- Id-based task dependencies were silently dropped, producing a plan with no
+  edge and no error
+- The review gate could not be configured: `OrchestratorSettings` read a
+  literal, so `blocking` was reachable only from tests
+- The orchestrator warned about a task cap after the last task had already
+  completed and nothing remained
+- `harmus workspaces` existed in the core CLI but was missing from the
+  documented command list
+- A `match` on an irrefutable pattern in `artifacts.rs` and a large enum
+  variant in the TUI workflow message, both clippy errors under `-D warnings`
+- MCP tool refusals said "not permitted by configuration" where they now name
+  `allowTools`/`denyTools` and are rejected before the server is contacted
+
+### Security
+
+- A worktree task runs with its own tool context rooted at the worktree and
+  without a session handle: it cannot touch the parent transcript or the
+  user's checkout
+- Integration refuses any path with uncommitted user changes and keeps the
+  user's file, even when the agent's patch would apply cleanly
+- A run with an interactive approval gate stays serialized; concurrency never
+  removes an approval
+- Subagents inherit the parent's autonomy level, approval hook, ignore rules,
+  and MCP policy, and cannot elevate them
+- No MCP server starts unless configured; `mcp.enabled` defaults to false and
+  `requireApproval` defaults to true
+
+### Compatibility
+
+- Existing configuration keys, CLI flags, and JSON-RPC methods keep working.
+  New methods and fields are additive; clients that ignore unknown fields are
+  unaffected
+- Delegation, file-writing subagents, parallel writes, and MCP stay off by
+  default, so an upgrade does not change behavior until a setting is enabled
+- Plans persisted by 0.7.0 load in 0.8.0; new fields default when absent
+
 ## [0.7.0] - 2026-12-25
 
 ### Added

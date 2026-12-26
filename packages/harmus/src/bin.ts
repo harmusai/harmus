@@ -14,6 +14,9 @@
  *   harmus config [get|set]      settings
  *   harmus tasks|workflows|skills|memory|agents|index|autonomy
  *                                task graph, workflows, skills, memory, roles, index
+ *   harmus workspaces [clean]    isolated task workspaces (git worktrees)
+ *   harmus mcp [list]            configured MCP servers and their tools
+ *   harmus artifacts             artifacts agents posted for a session
  *   harmus doctor                environment self-test
  *   harmus version
  */
@@ -54,7 +57,10 @@ ${accent("COMMANDS")}
   workflows          list/show/run reusable engineering workflows
   skills             list/show/validate/approve/disable project skills
   memory             list/search/add/forget/prune durable project memory
-  agents             list specialized subagent roles
+  agents             list specialized subagent roles, models and limits
+  workspaces         list isolated task workspaces; clean removes leftovers
+  mcp                list configured MCP servers and discovered tools
+  artifacts          artifacts the agents posted (findings, ownership, blockers)
   autonomy           show the autonomy level and approval policy
   doctor             environment and self-test report
   version            print the version
@@ -127,6 +133,9 @@ async function main(): Promise<number> {
                 case "skills":
                 case "memory":
                 case "agents":
+                case "workspaces":
+                case "mcp":
+                case "artifacts":
                 case "autonomy": {
                         const result = spawnSync(findCore(), [cmd, ...rest], { stdio: "inherit" });
                         return result.status ?? 1;

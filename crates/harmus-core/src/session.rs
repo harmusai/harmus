@@ -111,7 +111,32 @@ pub struct Session {
     checkpoints: AtomicBool,
     /// Interrupted task steps recovered when the session was resumed.
     recovered_tasks: AtomicUsize,
+    /// Orchestration pause flag (the TUI sets and clears it).
+    paused: AtomicBool,
+    /// Total time spent paused, in milliseconds.
+    paused_ms: std::sync::atomic::AtomicU64,
+    /// Per-task cancellation flags, keyed by task id.
+    task_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Last orchestration state persisted for this session.
+    orchestration: Mutex<Option<OrchestrationState>>,
     pub created_at: String,
+}
+
+/// Durable orchestration state, written at the end of a run so a restart can
+/// tell completed work from interrupted work, pending integration, and
+/// unresolved conflicts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrchestrationState {
+    /// `finished`, `incomplete`, or `cancelled`.
+    pub phase: String,
+    #[serde(default)]
+    pub tasks_completed: Vec<String>,
+    #[serde(default)]
+    pub pending_integration: Vec<String>,
+    #[serde(default)]
+    pub conflicts: Vec<String>,
+    pub updated_at: String,
 }
 
 impl Session {
@@ -176,6 +201,10 @@ impl Session {
             checkpoint_error: Mutex::new(None),
             checkpoints: AtomicBool::new(true),
             recovered_tasks: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            paused_ms: std::sync::atomic::AtomicU64::new(0),
+            task_cancels: Mutex::new(HashMap::new()),
+            orchestration: Mutex::new(None),
             created_at,
         }
     }
@@ -234,6 +263,10 @@ impl Session {
             checkpoint_error: Mutex::new(None),
             checkpoints: AtomicBool::new(true),
             recovered_tasks: AtomicUsize::new(0),
+            paused: AtomicBool::new(false),
+            paused_ms: std::sync::atomic::AtomicU64::new(0),
+            task_cancels: Mutex::new(HashMap::new()),
+            orchestration: Mutex::new(None),
             created_at: transcript.created_at.clone(),
         };
         let recovered = session.recover_interrupted_plan();
@@ -335,6 +368,92 @@ impl Session {
             }
         }
         recovered
+    }
+
+    /// Pause scheduling. Running agents finish their current turn; the
+    /// orchestrator starts nothing new until `resume`.
+    pub fn pause(&self) {
+        self.paused.store(true, Ordering::Relaxed);
+        self.append_record(&serde_json::json!({
+            "type": "orchestration_pause",
+            "at": crate::util::timestamp_iso(),
+        }));
+    }
+
+    pub fn unpause(&self) {
+        self.paused.store(false, Ordering::Relaxed);
+        self.append_record(&serde_json::json!({
+            "type": "orchestration_resume",
+            "at": crate::util::timestamp_iso(),
+        }));
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Add to the paused-time counter (used by the orchestrator).
+    pub fn add_paused_ms(&self, ms: u64) {
+        self.paused_ms
+            .fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn paused_ms(&self) -> u64 {
+        self.paused_ms.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The cancellation flag for one task, created on demand. The orchestrator
+    /// passes it to the subagent watchdog, so cancelling one task does not
+    /// cancel the run.
+    pub fn task_cancel_flag(&self, task_id: &str) -> Arc<AtomicBool> {
+        let mut guards = self.task_cancels.lock().unwrap();
+        Arc::clone(
+            guards
+                .entry(task_id.to_string())
+                .or_insert_with(|| Arc::new(AtomicBool::new(false))),
+        )
+    }
+
+    /// Cancel one task. Returns false when the task id is unknown.
+    pub fn cancel_task(&self, task_id: &str) -> bool {
+        let guards = self.task_cancels.lock().unwrap();
+        match guards.get(task_id) {
+            Some(flag) => {
+                flag.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn is_task_cancelled(&self, task_id: &str) -> bool {
+        self.task_cancels
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map(|flag| flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    /// Forget per-task flags. Called when a run starts, so a previous
+    /// cancellation does not leak into the next one.
+    pub fn clear_task_cancels(&self) {
+        self.task_cancels.lock().unwrap().clear();
+    }
+
+    /// Persist the latest orchestration state. Recovery reads this to tell
+    /// finished work from interrupted work.
+    pub fn set_orchestration_state(&self, state: OrchestrationState) {
+        self.append_record(&serde_json::json!({
+            "type": "orchestration",
+            "state": state,
+            "at": crate::util::timestamp_iso(),
+        }));
+        *self.orchestration.lock().unwrap() = Some(state);
+    }
+
+    pub fn orchestration_state(&self) -> Option<OrchestrationState> {
+        self.orchestration.lock().unwrap().clone()
     }
 
     /// Apply a plan update from the `update_plan` tool.

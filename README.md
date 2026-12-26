@@ -77,27 +77,38 @@ harmus                         # launch the interactive TUI
 harmus ask "summarize this repo"   # or run a one-shot task
 ```
 
-## What's new in 0.7.0
+## What's new in 0.8.0
 
-- **A truncated model response is never a success.** Providers report
-  `finish_reason` `length`/`max_tokens`, Anthropic `max_tokens`, and Gemini
-  `MAX_TOKENS`; the agent continues the answer, refuses to loop, and fails
-  with an actionable error instead of reporting completion.
-- **`harmus context` explains itself.** Every loaded file shows its role,
-  size, and estimated token cost against the context budget; skipped files
-  are listed with the reason (`.harmusignore`, empty, unreadable).
-- **Plugin permissions are enforced.** `ctx.exec`, `ctx.fetch`, and
-  `ctx.resolvePath` check declared capabilities, and validation rejects an
-  entry module that uses shell, network, or filesystem writes without
-  declaring them. Plugin failures become tool errors, not crashes.
-- **Workspace boundaries are tighter.** Symlink escapes — including dangling
-  links — are refused after canonicalization, with a regression test.
-- **The TUI handles real terminals.** Wrapping counts display cells, so CJK
-  and emoji stay aligned; width clamps to one cell and the footer collapses
-  in tiny windows instead of overflowing.
+- **Eleven specialized agents that coordinate.** `research`, `planning`,
+  `architecture`, `coding`, `frontend`, `backend`, `testing`, `debugging`,
+  `security`, `review`, and `documentation` roles, each with its own model,
+  tool set, token budget, and deadline. Agents exchange structured artifacts
+  (`research`, `requirements`, `decision`, `ownership`, `test_result`,
+  `blocker`, `integration`, `review`) instead of loose prose, and the parent
+  validates a result before accepting it.
+- **Isolated parallel implementation.** Write tasks run in their own git
+  worktree, several at once when you enable it, so one agent cannot overwrite
+  another's work or your uncommitted edits. Changes are collected as patches
+  and integrated through explicit conflict, scope, and validity checks.
+- **A parent that supervises.** Stalled agents, agents that overrun a budget,
+  agents that report success without running the check they were given, and
+  agents that write outside their files are all caught and reported rather
+  than trusted.
+- **Independent review gate.** Code review runs as a read-only pass over the
+  actual diff, with severity, file, line, and a suggested fix. Set
+  `{"review": {"gate": "blocking"}}` and a critical finding stops integration.
+- **Per-role model routing with fallbacks.** Cheap models for cheap work, a
+  strong model for coding or review, and a validated fallback chain. A model
+  that cannot call tools is refused for a role that needs them.
+- **MCP tools.** Connect stdio Model Context Protocol servers, discover their
+  tools, and let the agent call them through the same permission and approval
+  path as every other external tool.
+- **A control center, not a log.** The TUI shows the task board with live
+  per-agent progress, isolation and integration status, `/agents`,
+  `/workspaces`, `/artifacts`, `/pause`, `/continue`, and `/cancel <task>`.
 
-Full details: [v0.7.0 release notes](docs/releases/v0.7.0.md) and
-[v0.7.0 audit](docs/releases/v0.7.0-audit.md).
+Full details: [v0.8.0 release notes](docs/releases/v0.8.0.md) and
+[v0.8.0 audit](docs/releases/v0.8.0-audit.md).
 
 ## What is Harmus?
 
@@ -111,7 +122,7 @@ It is built as three layers, each in the language best suited to the job:
 
 | Layer | Language | Role |
 | --- | --- | --- |
-| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, planning, context compaction, verification, tools (`read` `write` `edit` `apply_patch` `bash` `glob` `grep` `ls` `git` `diagnostics` `find_symbol` `project` `test` `verify` `update_plan`), sessions, markdown context loading, `.harmusignore`, model providers |
+| [`crates/harmus-core`](crates/harmus-core) | Rust | The agent engine: agent loop, planning, orchestration, isolated workspaces, integration, artifacts, context compaction, verification, tools (`read` `write` `edit` `apply_patch` `bash` `glob` `grep` `ls` `git` `diagnostics` `find_symbol` `project` `test` `verify` `update_plan`), MCP client, sessions, markdown context loading, `.harmusignore`, model providers |
 | [`crates/harmus-tui`](crates/harmus-tui) | Rust + OpenTUI | The interactive terminal interface |
 | [`packages/harmus`](packages/harmus) | TypeScript + Bun | The `harmus` CLI: command routing, configuration, plugin runtime, model catalog |
 
@@ -161,16 +172,25 @@ Full details in [docs/models.md](docs/models.md).
 ## Autonomous workflows
 
 Complex requests become a task graph: each task has an id, objective,
-assigned role, priority, dependencies, files, verification requirements, and
-status. Harmus schedules ready tasks, runs independent read-only work in
-parallel, serializes writes, enforces per-task budgets and deadlines, and
-reports conflicts instead of overwriting another task's changes.
+assigned role, priority, dependencies, files, verification requirements,
+deadline, and status. Harmus schedules ready tasks, runs independent read-only
+work in parallel, isolates write tasks in git worktrees so several can run at
+once, enforces per-task budgets and deadlines, validates each result, reviews
+changes, and integrates them through explicit conflict checks instead of
+overwriting another task's work.
 
 | Capability | What it does | Default |
 | --- | --- | --- |
-| Task graph | dependencies, retries, cancellation, persisted per session | always available |
-| Subagents | `research`, `planning`, `coding`, `testing`, `review`, `debugging` roles over the same agent loop | `subagents.enabled: false` |
+| Task graph | dependencies, dynamic add/remove/relink, retries, cancellation, deadlines, persisted per session | always available |
+| Agents | 11 roles over the same agent loop, each with its own model, tools, budget, and timeout | `subagents.enabled: false` |
+| Artifacts | structured facts agents exchange; the parent validates results against them | with agents |
+| Isolated workspaces | a git worktree per write task, crash-recoverable, cleaned up automatically | `workspaces.isolation: "auto"` |
+| Parallel writes | several write tasks at once, each isolated, capped and explicit | `workspaces.parallelWrites: false` |
+| Integration | overlap, scope, user-change, and patch validity checks; no blind overwrite | always on |
+| Review gate | independent read-only review over the diff, blocking or advisory | `review.gate: "advisory"` |
+
 | Workflows | feature development, bug investigation, refactoring, code review, test generation, documentation | `workflows.enabled: true`, approval required |
+| MCP | external tool servers over stdio, permission- and approval-gated | `mcp.enabled: false` |
 | Skills | reusable Markdown procedures with validation and activation checks | `skills.enabled: true` |
 | Memory | curated project facts, deduplicated, secret-free, persisted | `memory.enabled: true` |
 | Index | incremental file/import/symbol index for impact analysis | `index.enabled: true` |
@@ -178,16 +198,21 @@ reports conflicts instead of overwriting another task's changes.
 ```sh
 harmus workflows                                  # list
 harmus workflows run bug-investigation "flaky test in ci" --yes
-harmus tasks                                      # state of the last task graph
-harmus agents                                     # roles and limits
+harmus tasks                                      # task graph, attempts, integration
+harmus agents                                     # roles, models, budgets, limits
+harmus workspaces                                 # isolated worktrees and cleanup
+harmus artifacts                                  # what the agents reported
+harmus mcp                                        # external tool servers
 harmus autonomy                                   # what will ask for approval
 ```
 
-Delegation and file-writing subagents stay off until you enable them. The
-parent agent remains responsible for the overall task and reviews subagent
-results before integrating them. See [docs/orchestration.md](docs/orchestration.md),
-[docs/skills.md](docs/skills.md), [docs/memory.md](docs/memory.md), and
-[docs/autonomy.md](docs/autonomy.md).
+Delegation, file-writing subagents, and parallel writes stay off until you
+enable them. The parent agent remains responsible for the overall task and
+validates subagent results before integrating them. See
+[docs/orchestration.md](docs/orchestration.md),
+[docs/workspaces.md](docs/workspaces.md), [docs/mcp.md](docs/mcp.md),
+[docs/autonomy.md](docs/autonomy.md), [docs/skills.md](docs/skills.md), and
+[docs/memory.md](docs/memory.md).
 
 ## Context files
 

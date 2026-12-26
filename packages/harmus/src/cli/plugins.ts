@@ -67,7 +67,7 @@ const PLUGIN_PKG = (name: string) => `{
 	"main": "index.ts",
 	"keywords": ["harmus-plugin"],
 	"dependencies": {
-		"@harmusai/harmus-plugin-sdk": "workspace:0.7.0"
+		"@harmusai/harmus-plugin-sdk": "workspace:0.8.0"
 	}
 }
 `;

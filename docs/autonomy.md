@@ -59,9 +59,34 @@ everything, which is why it is an explicit flag rather than a setting.
 - A subagent inherits the parent's autonomy level, approval hook, and
   `.harmusignore` handling. It cannot raise its own permissions, cannot
   delegate further, and stops at the same approval prompts.
-- Write roles run one at a time, so two agents cannot interleave writes.
-  Conflicting changes to the same file are reported as conflicts instead of
-  being silently merged.
+- Write roles run one at a time, so two agents cannot interleave writes, unless
+  isolated workspaces and parallel writes are both enabled. In that case each
+  write task gets its own git worktree, and the change is integrated through
+  the checks in [workspaces.md](workspaces.md): overlapping edits by
+  independent tasks, paths with uncommitted user changes, out-of-scope writes,
+  and patches that do not apply are refused and reported.
+- A worktree task runs with its own tool context rooted at the worktree and
+  with no session handle, so it cannot change the parent transcript or reach
+  the user's checkout.
+- A run with an interactive approval gate is serialized. Harmus will not trade
+  an approval gate for concurrency.
+- The parent validates what a subagent claims: a write task that declared a
+  check and ran none is rejected as "no evidence", a reported `blocker` fails
+  the task, and a change outside the declared files is refused.
+
+## External tool servers (MCP)
+
+- No MCP server is started unless it is named under `mcp.servers` and
+  `mcp.enabled` is true. Nothing is fetched or launched implicitly.
+- `allowTools` and `denyTools` are enforced before the server is contacted;
+  `requireApproval` defaults to true, so each call goes through the same
+  approval hook as a shell command.
+- Requests time out, child processes are shut down when the session ends, and
+  server output plus configured environment values are redacted before they
+  reach the transcript.
+- A subagent inherits the configured server set and rules; it cannot add a
+  server or relax a denial.
+- See [mcp.md](mcp.md) for the configuration reference.
 
 ## Resource limits
 
@@ -75,6 +100,10 @@ everything, which is why it is an explicit flag rather than a setting.
 | `subagents.timeoutSecs` | 300 | Wall clock per subagent |
 | `subagents.maxDelegations` | 2 | Delegations per turn and tasks per run |
 | `subagents.maxParallel` | 2 | Concurrent read-only subagents |
+| `workspaces.maxParallelWrites` | 3 | Concurrent write tasks in isolated worktrees |
+| `agents.<role>.tokenBudget` | — | Tokens per task for one role |
+| `agents.<role>.timeoutSecs` | — | Wall clock per task for one role |
+| `mcp.servers.<name>.timeoutSecs` | 30 | Per-request timeout for an external tool |
 | `index.maxFiles` | 5000 | Files in the repository index |
 | `memory.maxInjected` | 12 | Memory entries in the prompt |
 

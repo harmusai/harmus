@@ -9,6 +9,7 @@
 //! Harmus is an independent project.
 
 pub mod agent;
+pub mod artifacts;
 pub mod checkpoint;
 pub mod compact;
 pub mod config;
@@ -18,6 +19,8 @@ pub mod failure;
 pub mod git;
 pub mod ignore;
 pub mod index;
+pub mod integration;
+pub mod mcp;
 pub mod memory;
 pub mod orchestrator;
 pub mod patch;
@@ -27,6 +30,7 @@ pub mod providers;
 pub mod repo;
 pub mod report;
 pub mod review;
+pub mod routing;
 pub mod rpc;
 pub mod security;
 pub mod session;
@@ -40,6 +44,7 @@ pub mod types;
 pub mod util;
 pub mod verify;
 pub mod workflow;
+pub mod workspace;
 
 /// Core crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

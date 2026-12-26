@@ -52,6 +52,9 @@ fn run(args: Vec<String>) -> i32 {
         Some("tasks") => cli_extra::cmd_tasks(&args[1..]),
         Some("workflows") => cli_extra::cmd_workflows(&args[1..]),
         Some("agents") => cli_extra::cmd_agents(&args[1..]),
+        Some("workspaces") => cli_extra::cmd_workspaces(&args[1..]),
+        Some("mcp") => cli_extra::cmd_mcp(&args[1..]),
+        Some("artifacts") => cli_extra::cmd_artifacts(&args[1..]),
         Some("autonomy") => cli_extra::cmd_autonomy(&args[1..]),
         Some("git") => cmd_git(&args[1..]),
         Some("models") => cmd_models(&args[1..]),
@@ -90,7 +93,10 @@ USAGE:
                                                    inspect and manage project skills
   harmus-core memory [list|search|add|forget|prune]
                                                    inspect and manage project memory
-  harmus-core agents [--json]                      list specialized subagent roles
+  harmus-core agents [--json]                      list specialized subagent roles and their effective model/limits
+  harmus-core workspaces [list|clean] [--json]     inspect or remove isolated task workspaces
+  harmus-core artifacts [--session <id>] [--json]  inspect the artifacts agents posted
+  harmus-core mcp [list] [--json]                  inspect configured MCP servers and tools
   harmus-core autonomy [--json]                    show the autonomy level and approval policy
   harmus-core git [status|diff|summary] [--cwd]    inspect the repository (read-only)
   harmus-core models [--provider <id>]             list models (API + local)
@@ -558,6 +564,27 @@ pub(crate) fn print_event(event: &AgentEvent, json_mode: bool, suppress_text: bo
             status,
             summary,
         } => eprintln!("\n# workflow {name} {status}: {summary}"),
+        AgentEvent::TaskProgress {
+            id,
+            agent,
+            turns,
+            tool_calls,
+            tokens,
+            elapsed_ms,
+        } => eprintln!(
+            "# progress {id} ({agent}): {turns} turn(s), {tool_calls} tool call(s), {tokens} token(s), {}",
+            harmus_core::util::format_duration_ms(*elapsed_ms)
+        ),
+        AgentEvent::Artifact {
+            task_id,
+            kind,
+            title,
+        } => eprintln!("# artifact {task_id} {kind}: {title}"),
+        AgentEvent::Integration {
+            task_id,
+            status,
+            summary,
+        } => eprintln!("# integration {task_id} {status}: {summary}"),
         AgentEvent::Notice { text } => eprintln!("# {text}"),
         AgentEvent::Usage { .. } | AgentEvent::TurnStart { .. } | AgentEvent::TurnEnd { .. } => {}
     }

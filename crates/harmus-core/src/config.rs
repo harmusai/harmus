@@ -35,7 +35,10 @@ pub struct ProviderDef {
 
 impl ProviderDef {
     pub fn tools_enabled(&self) -> bool {
-        self.tool_mode != "none"
+        !matches!(
+            self.tool_mode.trim().to_lowercase().as_str(),
+            "none" | "off" | "disabled" | "false"
+        )
     }
 }
 
@@ -108,6 +111,91 @@ impl RoutingSettings {
             && self.implementation.is_none()
             && self.review.is_none()
             && self.summarization.is_none()
+    }
+}
+
+/// Per-role overrides for a specialized agent. Every field is optional: an
+/// unset field keeps the role's default, so a partial configuration stays
+/// valid. Tool overrides can only *narrow* a role's tool set; they can never
+/// grant a write tool to a read-only role.
+#[derive(Debug, Clone, Default)]
+pub struct AgentRoleSettings {
+    /// Model for this role (`provider/model`).
+    pub model: Option<String>,
+    /// Models tried, in order, when the primary provider fails.
+    pub fallbacks: Vec<String>,
+    pub max_steps: Option<u32>,
+    pub max_tool_calls: Option<u32>,
+    pub timeout_secs: Option<u64>,
+    pub token_budget: Option<u64>,
+    /// Allowed tool names, intersected with the role's own tool set.
+    pub tools: Option<Vec<String>>,
+}
+
+/// One configured MCP server. Only servers named here are ever started.
+#[derive(Debug, Clone)]
+pub struct McpServerSettings {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<String>,
+    pub enabled: bool,
+    /// When non-empty, only these tools may be called.
+    pub allow_tools: Vec<String>,
+    /// Tools that are never called, even if allowed.
+    pub deny_tools: Vec<String>,
+    /// Ask before every tool call (default: true).
+    pub require_approval: bool,
+    pub timeout_secs: u64,
+}
+
+impl Default for McpServerSettings {
+    fn default() -> Self {
+        McpServerSettings {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            enabled: true,
+            allow_tools: Vec::new(),
+            deny_tools: Vec::new(),
+            require_approval: true,
+            timeout_secs: 30,
+        }
+    }
+}
+
+/// Model Context Protocol policy.
+#[derive(Debug, Clone, Default)]
+pub struct McpSettings {
+    /// Master switch. Off by default: starting external processes is opt-in.
+    pub enabled: bool,
+    pub servers: Vec<McpServerSettings>,
+}
+
+/// Isolated workspace policy for multi-agent execution.
+#[derive(Debug, Clone)]
+pub struct WorkspaceSettings {
+    /// Isolation mode for write tasks.
+    pub isolation: crate::workspace::IsolationMode,
+    /// Allow write tasks to run concurrently in separate workspaces.
+    pub parallel_writes: bool,
+    /// Keep worktrees after a run (for inspection) instead of removing them.
+    pub keep: bool,
+    /// Maximum write tasks running at once when parallel writes are enabled.
+    pub max_parallel_writes: usize,
+}
+
+impl Default for WorkspaceSettings {
+    fn default() -> Self {
+        WorkspaceSettings {
+            isolation: crate::workspace::IsolationMode::Auto,
+            parallel_writes: false,
+            keep: false,
+            max_parallel_writes: 3,
+        }
     }
 }
 
@@ -263,6 +351,14 @@ pub struct Config {
     pub index: IndexSettings,
     /// Workflow policy.
     pub workflows: WorkflowSettings,
+    /// Per-role overrides for specialized agents, keyed by canonical role name.
+    pub agents: BTreeMap<String, AgentRoleSettings>,
+    /// Model Context Protocol policy.
+    pub mcp: McpSettings,
+    /// Isolated workspace policy.
+    pub workspaces: WorkspaceSettings,
+    /// Whether an independent review pass gates integration.
+    pub review_gate: crate::review::GatePolicy,
     /// How much runs without approval.
     pub autonomy: crate::security::AutonomyLevel,
     /// Wall-clock cap for one user request (0 disables the deadline).
@@ -307,6 +403,10 @@ impl Default for Config {
             memory: MemorySettings::default(),
             index: IndexSettings::default(),
             workflows: WorkflowSettings::default(),
+            agents: BTreeMap::new(),
+            mcp: McpSettings::default(),
+            workspaces: WorkspaceSettings::default(),
+            review_gate: crate::review::GatePolicy::Advisory,
             autonomy: crate::security::AutonomyLevel::default(),
             turn_timeout_secs: DEFAULT_TURN_TIMEOUT_SECS,
             checkpoints: true,
@@ -378,6 +478,17 @@ impl Config {
         }
         if env_flag("HARMUS_ALLOW_OUTSIDE_WORKSPACE") {
             cfg.allow_outside_workspace = true;
+        }
+        if env_flag("HARMUS_PARALLEL_WRITES") {
+            cfg.workspaces.parallel_writes = true;
+        }
+        if env_flag("HARMUS_MCP") {
+            cfg.mcp.enabled = true;
+        }
+        if let Some(mode) = crate::util::env_prefixed("WORKSPACE_ISOLATION") {
+            if let Some(parsed) = crate::workspace::IsolationMode::parse(&mode) {
+                cfg.workspaces.isolation = parsed;
+            }
         }
         if env_flag("HARMUS_ALLOW_DESTRUCTIVE") {
             cfg.allow_destructive = true;
@@ -999,6 +1110,132 @@ fn apply_settings(cfg: &mut Config, v: &Value) {
             cfg.verify.timeout_secs = t.clamp(10, 86_400);
         }
     }
+    if let Some(agents) = obj.get("agents").and_then(Value::as_object) {
+        for (name, value) in agents {
+            let Some(role) = crate::subagent::AgentRole::parse(name) else {
+                continue;
+            };
+            let entry = cfg.agents.entry(role.as_str().to_string()).or_default();
+            if let Some(model) = value.get("model").and_then(Value::as_str) {
+                entry.model = Some(model.trim().to_string());
+            }
+            if let Some(fallbacks) = value.get("fallbacks").and_then(Value::as_array) {
+                entry.fallbacks = fallbacks
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            if let Some(n) = value.get("maxSteps").and_then(Value::as_u64) {
+                entry.max_steps = Some((n as u32).clamp(1, 200));
+            }
+            if let Some(n) = value.get("maxToolCalls").and_then(Value::as_u64) {
+                entry.max_tool_calls = Some((n as u32).clamp(1, 1000));
+            }
+            if let Some(n) = value.get("timeoutSecs").and_then(Value::as_u64) {
+                entry.timeout_secs = Some(n.clamp(10, 86_400));
+            }
+            if let Some(n) = value.get("tokenBudget").and_then(Value::as_u64) {
+                entry.token_budget = Some(n.clamp(1000, 50_000_000));
+            }
+            if let Some(tools) = value.get("tools").and_then(Value::as_array) {
+                entry.tools = Some(
+                    tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
+                );
+            }
+        }
+    }
+    if let Some(workspaces) = obj.get("workspaces").and_then(Value::as_object) {
+        if let Some(mode) = workspaces.get("isolation").and_then(Value::as_str) {
+            if let Some(parsed) = crate::workspace::IsolationMode::parse(mode) {
+                cfg.workspaces.isolation = parsed;
+            }
+        }
+        if let Some(b) = workspaces.get("parallelWrites").and_then(Value::as_bool) {
+            cfg.workspaces.parallel_writes = b;
+        }
+        if let Some(b) = workspaces.get("keep").and_then(Value::as_bool) {
+            cfg.workspaces.keep = b;
+        }
+        if let Some(n) = workspaces.get("maxParallelWrites").and_then(Value::as_u64) {
+            cfg.workspaces.max_parallel_writes = (n as usize).clamp(1, 8);
+        }
+    }
+    if let Some(review) = obj.get("review").and_then(Value::as_object) {
+        let raw = review
+            .get("gate")
+            .or_else(|| review.get("reviewGate"))
+            .and_then(Value::as_str);
+        if let Some(policy) = raw.and_then(crate::review::GatePolicy::parse) {
+            cfg.review_gate = policy;
+        }
+    }
+    if let Some(mcp) = obj.get("mcp") {
+        if let Some(b) = mcp.get("enabled").and_then(Value::as_bool) {
+            cfg.mcp.enabled = b;
+        }
+        if let Some(servers) = mcp.get("servers").and_then(Value::as_object) {
+            for (name, value) in servers {
+                let mut server = McpServerSettings {
+                    name: name.clone(),
+                    ..McpServerSettings::default()
+                };
+                if let Some(command) = value.get("command").and_then(Value::as_str) {
+                    server.command = command.trim().to_string();
+                }
+                if let Some(args) = value.get("args").and_then(Value::as_array) {
+                    server.args = args
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(env) = value.get("env").and_then(Value::as_object) {
+                    for (key, val) in env {
+                        if let Some(val) = val.as_str() {
+                            server.env.insert(key.clone(), val.to_string());
+                        }
+                    }
+                }
+                if let Some(cwd) = value.get("cwd").and_then(Value::as_str) {
+                    server.cwd = Some(cwd.to_string());
+                }
+                if let Some(b) = value.get("enabled").and_then(Value::as_bool) {
+                    server.enabled = b;
+                }
+                if let Some(tools) = value.get("allowTools").and_then(Value::as_array) {
+                    server.allow_tools = tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(tools) = value.get("denyTools").and_then(Value::as_array) {
+                    server.deny_tools = tools
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect();
+                }
+                if let Some(b) = value.get("requireApproval").and_then(Value::as_bool) {
+                    server.require_approval = b;
+                }
+                if let Some(n) = value.get("timeoutSecs").and_then(Value::as_u64) {
+                    server.timeout_secs = n.clamp(1, 3600);
+                }
+                if server.command.is_empty() {
+                    continue;
+                }
+                cfg.mcp.servers.push(server);
+            }
+        }
+    }
     if let Some(providers) = obj.get("providers").and_then(Value::as_object) {
         for (id, pv) in providers {
             let profile = cfg.providers.entry(id.clone()).or_default();
@@ -1063,6 +1300,57 @@ mod tests {
             .unwrap();
         assert_eq!(m.def.id, "openrouter");
         assert_eq!(m.model, "anthropic/claude-sonnet-4-5");
+    }
+
+    #[test]
+    fn multi_agent_settings_are_parsed_with_bounds() {
+        let json = serde_json::json!({
+            "subagents": { "enabled": true, "maxParallel": 99, "timeoutSecs": 1 },
+            "agents": {
+                "coding": { "model": "mock/code", "maxSteps": 500, "tokenBudget": 10 },
+                "review": { "model": "mock/review", "tools": ["read", "grep"] },
+                "not-a-role": { "model": "mock/x" }
+            },
+            "workspaces": { "isolation": "worktree", "parallelWrites": true, "maxParallelWrites": 99 },
+            "review": { "gate": "blocking" },
+            "mcp": {
+                "enabled": true,
+                "servers": {
+                    "fs": { "command": "mcp-fs", "args": ["--root", "."], "denyTools": ["delete"], "requireApproval": false },
+                    "broken": { "args": [] }
+                }
+            }
+        });
+        let mut cfg = Config::default();
+        apply_settings(&mut cfg, &json);
+
+        assert_eq!(cfg.subagents.max_parallel, 8, "clamped");
+        assert_eq!(cfg.subagents.timeout_secs, 10, "clamped");
+        let coding = cfg.agents.get("coding").expect("coding overrides");
+        assert_eq!(coding.model.as_deref(), Some("mock/code"));
+        assert_eq!(coding.max_steps, Some(200), "clamped");
+        assert_eq!(coding.token_budget, Some(1000), "clamped");
+        assert!(!cfg.agents.contains_key("not-a-role"));
+        assert_eq!(
+            cfg.agents["review"].tools.as_deref(),
+            Some(&["read".to_string(), "grep".to_string()][..])
+        );
+
+        assert_eq!(cfg.workspaces.max_parallel_writes, 8, "clamped");
+        assert!(cfg.workspaces.parallel_writes);
+        assert_eq!(cfg.workspaces.isolation.as_str(), "worktree");
+        assert_eq!(cfg.review_gate.as_str(), "blocking");
+
+        assert_eq!(
+            cfg.mcp.servers.len(),
+            1,
+            "a server without a command is skipped"
+        );
+        let server = &cfg.mcp.servers[0];
+        assert_eq!(server.name, "fs");
+        assert_eq!(server.deny_tools, vec!["delete".to_string()]);
+        assert!(!server.require_approval);
+        assert_eq!(server.args, vec!["--root".to_string(), ".".to_string()]);
     }
 
     #[test]
