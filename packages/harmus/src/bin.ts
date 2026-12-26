@@ -80,7 +80,7 @@ ${accent("MODEL")}
   local models:      Ollama, LM Studio, llama.cpp — detected automatically
 
 ${accent("MORE")}
-  docs:   https://harmus.dev        repo: github.com/harmusai/harmus
+  docs:   https://harmus.dev        repo: github.com/Fumaly/harmus
   context files: harmus.md, AGENTS.md, SKILLS.md, .harmus/**/*.md
   ignore file:   .harmusignore      agent dir: .harmus/ (global: ~/.harmus/)
 `;

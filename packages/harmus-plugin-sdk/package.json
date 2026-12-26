@@ -1,5 +1,5 @@
 {
-	"name": "@harmusai/harmus-plugin-sdk",
+	"name": "@fumaly/harmus-plugin-sdk",
 	"version": "0.8.0",
 	"description": "Plugin development SDK for Harmus — types, helpers, and the plugin API surface.",
 	"type": "module",
@@ -10,6 +10,6 @@
 	},
 	"keywords": ["harmus", "plugin", "sdk", "agent", "cli"],
 	"license": "MIT",
-	"repository": "https://github.com/harmusai/harmus",
+	"repository": "https://github.com/Fumaly/harmus",
 	"files": ["src", "README.md"]
 }

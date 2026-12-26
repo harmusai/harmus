@@ -17,7 +17,7 @@ import { bold, dim, green, red, yellow, accent } from "../ansi.ts";
 import { projectRoot } from "../settings.ts";
 import { plural } from "../ui.ts";
 
-const PLUGIN_TEMPLATE = `import { definePlugin, defineTool, defineCommand } from "@harmusai/harmus-plugin-sdk";
+const PLUGIN_TEMPLATE = `import { definePlugin, defineTool, defineCommand } from "@fumaly/harmus-plugin-sdk";
 
 /**
  * __NAME__ — a Harmus plugin.
@@ -67,7 +67,7 @@ const PLUGIN_PKG = (name: string) => `{
 	"main": "index.ts",
 	"keywords": ["harmus-plugin"],
 	"dependencies": {
-		"@harmusai/harmus-plugin-sdk": "workspace:0.8.0"
+		"@fumaly/harmus-plugin-sdk": "workspace:0.8.0"
 	}
 }
 `;

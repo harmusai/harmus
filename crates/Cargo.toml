@@ -6,8 +6,8 @@ members = ["harmus-core", "harmus-tui"]
 version = "0.8.0"
 edition = "2021"
 license = "MIT"
-authors = ["Harmus"]
-repository = "https://github.com/harmusai/harmus"
+authors = ["Fumaly"]
+repository = "https://github.com/Fumaly/harmus"
 
 [profile.release]
 opt-level = 2

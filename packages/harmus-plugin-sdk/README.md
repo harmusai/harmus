@@ -1,6 +1,6 @@
-# @harmusai/harmus-plugin-sdk
+# @fumaly/harmus-plugin-sdk
 
-The **Plugin Development SDK** for [Harmus](https://github.com/harmusai/harmus).
+The **Plugin Development SDK** for [Harmus](https://github.com/Fumaly/harmus).
 
 Write Harmus plugins in TypeScript, run them on Bun. A plugin is a module
 whose default export (or `plugin` export) is a `HarmusPlugin` object:
@@ -14,7 +14,7 @@ harmus plugins create my-plugin     # scaffolds .harmus/plugins/my-plugin
 ```
 
 ```ts
-import { definePlugin, defineTool, textOutput } from "@harmusai/harmus-plugin-sdk";
+import { definePlugin, defineTool, textOutput } from "@fumaly/harmus-plugin-sdk";
 
 const summarize = defineTool({
 	name: "summarize_file",
@@ -53,7 +53,7 @@ plugin tools execute in Bun, results flow back into the Rust agent loop.
 ## Install (published usage)
 
 ```sh
-bun add @harmusai/harmus-plugin-sdk
+bun add @fumaly/harmus-plugin-sdk
 ```
 
 In the Harmus repository the SDK lives at `packages/harmus-plugin-sdk`;

@@ -17,7 +17,7 @@ import type {
 	HarmusPlugin,
 	PluginConfig,
 	PluginPermissions,
-} from "@harmusai/harmus-plugin-sdk";
+} from "@fumaly/harmus-plugin-sdk";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -57,7 +57,7 @@ try {
 			name: "harmus-plugin-sdk-resolver",
 			// deno-lint-ignore no-explicit-any
 			setup(build: any) {
-				build.onResolve({ filter: /^@harmusai\/harmus-plugin-sdk$/ }, () => ({ path: sdkPath }));
+				build.onResolve({ filter: /^@fumaly\/harmus-plugin-sdk$/ }, () => ({ path: sdkPath }));
 			},
 		});
 	}
@@ -70,7 +70,7 @@ function resolveSDK(): string | null {
 		// Workspace layout (repo + bun workspaces).
 		new URL("../../../harmus-plugin-sdk/src/index.ts", import.meta.url).pathname,
 		// npm layout (installed package with a sibling SDK).
-		new URL("../../node_modules/@harmusai/harmus-plugin-sdk/src/index.ts", import.meta.url).pathname,
+		new URL("../../node_modules/@fumaly/harmus-plugin-sdk/src/index.ts", import.meta.url).pathname,
 	];
 	for (const c of candidates) {
 		if (existsSync(c)) return c;
@@ -458,15 +458,15 @@ async function loadPluginDir(
 	};
 }
 
-/** Link `<pluginDir>/node_modules/@harmusai/harmus-plugin-sdk` to the SDK
+/** Link `<pluginDir>/node_modules/@fumaly/harmus-plugin-sdk` to the SDK
  * shipped with this CLI, so bare imports resolve for local plugins. */
 function linkSdk(pluginDir: string) {
 	try {
 		const sdk = resolveSDK();
 		if (!sdk) return;
-		const target = join(pluginDir, "node_modules", "@harmusai", "harmus-plugin-sdk");
+		const target = join(pluginDir, "node_modules", "@fumaly", "harmus-plugin-sdk");
 		if (existsSync(target)) return;
-		mkdirSync(join(pluginDir, "node_modules", "@harmusai"), { recursive: true });
+		mkdirSync(join(pluginDir, "node_modules", "@fumaly"), { recursive: true });
 		symlinkSync(resolve(join(sdk, "..")), target, "dir");
 	} catch {
 		/* non-fatal: published plugins bring their own dependencies */
@@ -523,7 +523,7 @@ export async function discoverPluginReport(
 
 	const nm = join(cwd, "node_modules");
 	if (existsSync(nm)) {
-		for (const scope of ["", "@harmusai"]) {
+		for (const scope of ["", "@fumaly"]) {
 			const base = scope ? join(nm, scope) : nm;
 			if (!existsSync(base)) continue;
 			for (const entry of readdirSync(base)) {

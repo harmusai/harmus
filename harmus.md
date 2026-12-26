@@ -47,7 +47,7 @@ bun test
 ```
 
 Run the TypeScript type check with `bun run build` (or
-`bun run --filter='@harmusai/harmus' typecheck`).
+`bun run --filter='@fumaly/harmus' typecheck`).
 
 ## Run from source
 

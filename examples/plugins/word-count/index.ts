@@ -1,4 +1,4 @@
-import { definePlugin, defineTool, defineCommand, textOutput } from "@harmusai/harmus-plugin-sdk";
+import { definePlugin, defineTool, defineCommand, textOutput } from "@fumaly/harmus-plugin-sdk";
 
 /**
  * word-count — an example Harmus plugin.

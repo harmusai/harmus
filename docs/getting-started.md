@@ -7,13 +7,13 @@ Five minutes from zero to a running agent.
 **Linux / macOS**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Fumaly/harmus/main/install.sh | sh
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Fumaly/harmus/main/install.ps1 | iex
 ```
 
 The installer:
@@ -33,7 +33,7 @@ configuration in `~/.harmus/config.json` is never overwritten.
 Building from a local checkout:
 
 ```sh
-git clone https://github.com/harmusai/harmus
+git clone https://github.com/Fumaly/harmus
 cd harmus && sh install.sh --src "$(pwd)"
 ```
 

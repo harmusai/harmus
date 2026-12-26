@@ -5,10 +5,10 @@
 # plugin SDK, into %USERPROFILE%\.harmus by default.
 #
 # Usage:
-#   irm https://raw.githubusercontent.com/harmusai/harmus/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Fumaly/harmus/main/install.ps1 | iex
 #
 # Options (set before invoking):
-#   $env:HARMUS_REPO     git repo     (default: harmusai/harmus)
+#   $env:HARMUS_REPO     git repo     (default: Fumaly/harmus)
 #   $env:HARMUS_TAG       tag/branch   (default: main)
 #   $env:HARMUS_HOME      install root (default: ~\.harmus)
 #   $env:HARMUS_SRC_DIR   existing checkout to build from
@@ -18,7 +18,7 @@
 
 $ErrorActionPreference = "Stop"
 
-$Repo = if ($env:HARMUS_REPO) { $env:HARMUS_REPO } else { "harmusai/harmus" }
+$Repo = if ($env:HARMUS_REPO) { $env:HARMUS_REPO } else { "Fumaly/harmus" }
 $Tag = if ($env:HARMUS_TAG) { $env:HARMUS_TAG } else { "main" }
 $HomeDir = if ($env:HARMUS_HOME) { $env:HARMUS_HOME } else { Join-Path $env:USERPROFILE ".harmus" }
 $SrcExplicit = [bool]$env:HARMUS_SRC_DIR

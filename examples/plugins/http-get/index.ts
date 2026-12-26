@@ -1,4 +1,4 @@
-import { definePlugin, defineTool } from "@harmusai/harmus-plugin-sdk";
+import { definePlugin, defineTool } from "@fumaly/harmus-plugin-sdk";
 
 const MAX_BODY = 20_000;
 

@@ -6,10 +6,10 @@
 # plugin SDK, into ~/.harmus by default.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/harmusai/harmus/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Fumaly/harmus/main/install.sh | sh
 #
 # Options (env or flags):
-#   HARMUS_REPO     git repo to install from   (default: harmusai/harmus)
+#   HARMUS_REPO     git repo to install from   (default: Fumaly/harmus)
 #   HARMUS_TAG      tag or branch              (default: main)
 #   HARMUS_HOME     install root               (default: ~/.harmus)
 #   HARMUS_SRC_DIR  existing checkout to build from instead of cloning
@@ -22,7 +22,7 @@
 
 set -eu
 
-REPO="${HARMUS_REPO:-harmusai/harmus}"
+REPO="${HARMUS_REPO:-Fumaly/harmus}"
 TAG="${HARMUS_TAG:-main}"
 HOME_DIR="${HARMUS_HOME:-$HOME/.harmus}"
 SRC_DIR="${HARMUS_SRC_DIR:-}"

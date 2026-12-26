@@ -6,7 +6,7 @@
 //! (`harmus.md` and friends), `.harmusignore`, and the model provider
 //! layer (local + API).
 //!
-//! Harmus is an independent project.
+//! Harmus is a Fumaly project.
 
 pub mod agent;
 pub mod artifacts;
