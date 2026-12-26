@@ -152,6 +152,7 @@ The `mock` provider never touches the network:
 ```sh
 harmus-core ask "hi" --model mock/echo       # streams text back
 harmus-core ask "hi" --model mock/tools      # runs a real bash tool round-trip
+harmus-core ask "hi" --model mock/write      # writes mock_output.txt through the write tool
 harmus doctor                               # full self-test through the mock
 ```
 

@@ -137,6 +137,9 @@ pub struct PlanStep {
         skip_serializing_if = "is_default_max_attempts"
     )]
     pub max_attempts: u32,
+    /// Wall-clock budget for this task in seconds, when the plan set one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,6 +165,7 @@ impl Default for PlanStep {
             result: String::new(),
             attempts: 0,
             max_attempts: default_max_attempts(),
+            deadline_secs: None,
             started_at: None,
             ended_at: None,
         }
@@ -601,6 +605,371 @@ impl Plan {
         out
     }
 
+    // ---- dynamic task-graph operations -------------------------------------
+
+    /// Whether `ancestor` is a transitive dependency of `descendant`.
+    /// Unknown ids are not ancestors of anything.
+    pub fn is_ancestor_of(&self, ancestor: &str, descendant: &str) -> bool {
+        let (Some(ancestor), Some(descendant)) =
+            (self.find_task(ancestor), self.find_task(descendant))
+        else {
+            return false;
+        };
+        let mut stack = vec![descendant];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(node) = stack.pop() {
+            if !seen.insert(node) {
+                continue;
+            }
+            for dep in self.dependencies.iter().filter(|dep| dep.from == node) {
+                if dep.to == ancestor {
+                    return true;
+                }
+                stack.push(dep.to);
+            }
+        }
+        false
+    }
+
+    /// A dependency-safe order: every task appears after its dependencies,
+    /// ties broken by priority then plan order. Tasks in a cycle are appended
+    /// in plan order (validation reports them separately).
+    pub fn execution_order(&self) -> Vec<usize> {
+        let mut done: Vec<usize> = Vec::new();
+        let mut remaining: Vec<usize> = (0..self.steps.len()).collect();
+        while !remaining.is_empty() {
+            let mut candidates: Vec<usize> = remaining
+                .iter()
+                .copied()
+                .filter(|index| {
+                    self.dependencies
+                        .iter()
+                        .filter(|dep| dep.from == *index)
+                        .all(|dep| done.contains(&dep.to))
+                })
+                .collect();
+            if candidates.is_empty() {
+                // Cycle: keep going in plan order so the caller still gets a
+                // deterministic order; `validate` reports the cycle.
+                candidates = remaining.clone();
+            }
+            candidates.sort_by_key(|index| (self.steps[*index].priority.clamp(1, 3), *index));
+            let next = candidates[0];
+            done.push(next);
+            remaining.retain(|index| *index != next);
+        }
+        done
+    }
+
+    /// Every structural problem in the graph, not just the first.
+    pub fn validate(&self) -> Result<(), Vec<String>> {
+        let mut problems = Vec::new();
+        if self.steps.is_empty() {
+            problems.push("the plan has no steps".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for step in &self.steps {
+            if step.id.trim().is_empty() {
+                problems.push(format!("step `{}` has no id", step.title));
+            } else if !seen.insert(step.id.clone()) {
+                problems.push(format!("duplicate step id `{}`", step.id));
+            }
+            if step.title.trim().is_empty() {
+                problems.push(format!("step `{}` has no title", step.id));
+            }
+        }
+        for dep in &self.dependencies {
+            if dep.from >= self.steps.len() || dep.to >= self.steps.len() {
+                problems.push(format!(
+                    "dependency {} -> {} refers to a missing step",
+                    dep.from, dep.to
+                ));
+                continue;
+            }
+            if dep.from == dep.to {
+                problems.push(format!(
+                    "step `{}` depends on itself",
+                    self.steps[dep.from].id
+                ));
+            }
+        }
+        if validate_dependencies(self.steps.len(), &self.dependencies).is_err() {
+            problems.push("dependency cycle detected".into());
+        }
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems)
+        }
+    }
+
+    /// The next free `t<n>` id.
+    fn next_id(&self) -> String {
+        let mut n = self.steps.len() + 1;
+        loop {
+            let candidate = format!("t{n}");
+            if !self.steps.iter().any(|step| step.id == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Add a task without replacing the graph. Dependencies may be ids or
+    /// 1-based positions; a cycle or an unknown reference is rejected and the
+    /// plan is left untouched.
+    pub fn add_step(
+        &mut self,
+        mut step: PlanStep,
+        depends_on: &[String],
+    ) -> Result<String, String> {
+        if step.title.trim().is_empty() {
+            return Err("the task needs a title".into());
+        }
+        step.title = step.title.trim().to_string();
+        if step.id.trim().is_empty() {
+            step.id = self.next_id();
+        }
+        if self.steps.iter().any(|existing| existing.id == step.id) {
+            return Err(format!("a task with id `{}` already exists", step.id));
+        }
+        let mut resolved = Vec::new();
+        for reference in depends_on {
+            let Some(index) = self.find_task(reference) else {
+                return Err(format!(
+                    "unknown dependency `{reference}`; known tasks: {}",
+                    self.steps
+                        .iter()
+                        .map(|step| step.id.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            };
+            resolved.push(index);
+        }
+        let index = self.steps.len();
+        let mut dependencies = self.dependencies.clone();
+        for dep in resolved {
+            dependencies.push(PlanDependency {
+                from: index,
+                to: dep,
+            });
+        }
+        validate_dependencies(index + 1, &dependencies)?;
+        self.steps.push(step.clone());
+        self.dependencies = dependencies;
+        self.touch();
+        Ok(step.id)
+    }
+
+    /// Remove a task. Refuses while other tasks depend on it, so the graph
+    /// never gains a dangling reference; the caller must re-target first.
+    pub fn remove_step(&mut self, id: &str) -> Result<(), String> {
+        let Some(index) = self.find_task(id) else {
+            return Err(format!("no task `{id}`"));
+        };
+        if self.steps[index].status.is_active() {
+            return Err(format!("task `{id}` is running; cancel it first"));
+        }
+        let dependents: Vec<String> = self
+            .dependencies
+            .iter()
+            .filter(|dep| dep.to == index)
+            .map(|dep| self.steps[dep.from].id.clone())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(format!(
+                "task `{id}` is required by {}; re-target or remove those tasks first",
+                dependents.join(", ")
+            ));
+        }
+        self.steps.remove(index);
+        self.dependencies.retain(|dep| dep.from != index);
+        for dep in self.dependencies.iter_mut() {
+            if dep.to > index {
+                dep.to -= 1;
+            }
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Replace a task's dependencies.
+    pub fn set_dependencies(&mut self, id: &str, depends_on: &[String]) -> Result<(), String> {
+        let Some(index) = self.find_task(id) else {
+            return Err(format!("no task `{id}`"));
+        };
+        let mut resolved = Vec::new();
+        for reference in depends_on {
+            let Some(target) = self.find_task(reference) else {
+                return Err(format!("unknown dependency `{reference}`"));
+            };
+            if target == index {
+                return Err(format!("task `{id}` cannot depend on itself"));
+            }
+            resolved.push(target);
+        }
+        let mut dependencies: Vec<PlanDependency> = self
+            .dependencies
+            .iter()
+            .copied()
+            .filter(|dep| dep.from != index)
+            .collect();
+        for target in resolved {
+            dependencies.push(PlanDependency {
+                from: index,
+                to: target,
+            });
+        }
+        validate_dependencies(self.steps.len(), &dependencies)?;
+        self.dependencies = dependencies;
+        self.touch();
+        Ok(())
+    }
+
+    /// Patch one task's fields. Unknown fields are ignored; an invalid status
+    /// or a dependency change that creates a cycle is rejected untouched.
+    pub fn update_step(&mut self, id: &str, patch: &Value) -> Result<(), String> {
+        let Some(index) = self.find_task(id) else {
+            return Err(format!("no task `{id}`"));
+        };
+        let Some(obj) = patch.as_object() else {
+            return Err("the update must be a JSON object".into());
+        };
+        if let Some(depends) = obj.get("depends_on") {
+            let refs: Vec<String> = dep_refs(depends)
+                .into_iter()
+                .map(|dep| match dep {
+                    DepRef::Id(id) => id,
+                    DepRef::Position(n) => n.to_string(),
+                })
+                .collect();
+            self.set_dependencies(id, &refs)?;
+        }
+        let status = match obj.get("status").and_then(Value::as_str) {
+            Some(raw) => {
+                Some(StepStatus::parse(raw).ok_or_else(|| format!("unknown status `{raw}`"))?)
+            }
+            None => None,
+        };
+        let step = &mut self.steps[index];
+        if let Some(title) = obj.get("title").and_then(Value::as_str) {
+            if !title.trim().is_empty() {
+                step.title = title.trim().to_string();
+            }
+        }
+        if let Some(description) = obj.get("description").and_then(Value::as_str) {
+            step.description = description.trim().to_string();
+        }
+        if let Some(note) = obj.get("note").and_then(Value::as_str) {
+            step.note = note.trim().to_string();
+        }
+        if let Some(agent) = obj
+            .get("agent")
+            .or_else(|| obj.get("role"))
+            .and_then(Value::as_str)
+        {
+            if crate::subagent::AgentRole::parse(agent).is_none() {
+                return Err(format!("unknown agent role `{agent}`"));
+            }
+            step.agent = agent.trim().to_lowercase();
+        }
+        if obj.contains_key("files") {
+            step.files = string_list(obj.get("files"));
+        }
+        if obj.contains_key("verification") {
+            step.verification = string_list(obj.get("verification"));
+        }
+        if let Some(priority) = obj.get("priority").and_then(Value::as_u64) {
+            step.priority = priority.clamp(1, 3) as u8;
+        }
+        if let Some(n) = obj.get("max_attempts").and_then(Value::as_u64) {
+            step.max_attempts = (n as u32).clamp(1, 10);
+        }
+        if let Some(n) = obj
+            .get("deadlineSecs")
+            .or_else(|| obj.get("deadline_secs"))
+            .and_then(Value::as_u64)
+        {
+            step.deadline_secs = Some(n.clamp(5, 86_400));
+        }
+        if let Some(status) = status {
+            step.status = status;
+        }
+        self.touch();
+        Ok(())
+    }
+
+    /// Apply a structured graph operation.
+    pub fn apply_op(&mut self, op: &str, input: &Value) -> Result<String, String> {
+        match op.trim().to_lowercase().replace('-', "_").as_str() {
+            "add" | "add_task" | "create" => {
+                let raw = input
+                    .get("task")
+                    .or_else(|| input.get("step"))
+                    .cloned()
+                    .unwrap_or_else(|| input.clone());
+                let mut step = step_from_value(&raw)
+                    .ok_or_else(|| "add: the task needs a title".to_string())?;
+                if let Some(id) = raw.get("id").and_then(Value::as_str) {
+                    step.id = id.trim().to_string();
+                }
+                let refs: Vec<String> = dep_refs(
+                    raw.get("depends_on")
+                        .or_else(|| input.get("depends_on"))
+                        .unwrap_or(&Value::Null),
+                )
+                .into_iter()
+                .map(|dep| match dep {
+                    DepRef::Id(id) => id,
+                    DepRef::Position(n) => n.to_string(),
+                })
+                .collect();
+                self.add_step(step, &refs)
+            }
+            "remove" | "remove_task" | "delete" => {
+                let id = input
+                    .get("id")
+                    .or_else(|| input.get("task"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "remove: `id` is required".to_string())?;
+                self.remove_step(id)?;
+                Ok(format!("removed {id}"))
+            }
+            "update" | "update_task" => {
+                let id = input
+                    .get("id")
+                    .or_else(|| input.get("task"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "update: `id` is required".to_string())?;
+                let patch = input
+                    .get("patch")
+                    .cloned()
+                    .unwrap_or_else(|| input.clone());
+                self.update_step(id, &patch)?;
+                Ok(format!("updated {id}"))
+            }
+            "set_dependencies" | "depends_on" => {
+                let id = input
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "set_dependencies: `id` is required".to_string())?;
+                let refs: Vec<String> = dep_refs(input.get("depends_on").unwrap_or(&Value::Null))
+                    .into_iter()
+                    .map(|dep| match dep {
+                        DepRef::Id(id) => id,
+                        DepRef::Position(n) => n.to_string(),
+                    })
+                    .collect();
+                self.set_dependencies(id, &refs)?;
+                Ok(format!("{id} now depends on {}", refs.join(", ")))
+            }
+            other => Err(format!(
+                "update_plan: unknown op `{other}` (add, remove, update, set_dependencies, or omit `op` with a full `steps` array)"
+            )),
+        }
+    }
+
     pub fn to_json(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
@@ -632,14 +1001,21 @@ impl Plan {
                 self.goal = goal.trim().to_string();
             }
         }
+        if let Some(op) = input.get("op").and_then(Value::as_str) {
+            self.apply_op(op, input)?;
+            return Ok(());
+        }
         let Some(steps) = input.get("steps").and_then(Value::as_array) else {
-            return Err("update_plan: `steps` must be an array".into());
+            return Err(
+                "update_plan: `steps` must be an array (or pass `op` for a single change)".into(),
+            );
         };
         if steps.is_empty() {
             return Err("update_plan: a plan needs at least one step".into());
         }
         let mut parsed: Vec<PlanStep> = Vec::new();
         let mut dependencies = Vec::new();
+        let mut raw_dependencies: Vec<(usize, DepRef)> = Vec::new();
         for (i, step) in steps.iter().enumerate() {
             let mut parsed_step = match step {
                 Value::String(s) => PlanStep::new(s.clone()),
@@ -697,32 +1073,20 @@ impl Plan {
                     if let Some(n) = obj.get("max_attempts").and_then(Value::as_u64) {
                         step.max_attempts = (n as u32).clamp(1, 10);
                     }
+                    if let Some(n) = obj
+                        .get("deadlineSecs")
+                        .or_else(|| obj.get("deadline_secs"))
+                        .and_then(Value::as_u64)
+                    {
+                        step.deadline_secs = Some(n.clamp(5, 86_400));
+                    }
                     if let Some(raw) = obj.get("status").and_then(Value::as_str) {
                         step.status = StepStatus::parse(raw).ok_or_else(|| {
                             format!("update_plan: unknown status `{raw}` for step {}", i + 1)
                         })?;
                     }
-                    for dep in parse_depends_on(obj.get("depends_on")) {
-                        if dep == 0 {
-                            return Err(format!(
-                                "update_plan: depends_on for step {} is 1-based; got 0",
-                                i + 1
-                            ));
-                        }
-                        if dep > steps.len() {
-                            return Err(format!(
-                                "update_plan: step {} depends on step {dep}, but there are only {} steps",
-                                i + 1,
-                                steps.len()
-                            ));
-                        }
-                        if dep - 1 == i {
-                            return Err(format!("update_plan: step {} depends on itself", i + 1));
-                        }
-                        dependencies.push(PlanDependency {
-                            from: i,
-                            to: dep - 1,
-                        });
+                    for reference in dep_refs(obj.get("depends_on").unwrap_or(&Value::Null)) {
+                        raw_dependencies.push((i, reference));
                     }
                     step
                 }
@@ -733,6 +1097,25 @@ impl Plan {
             }
             parsed_step.title = parsed_step.title.trim().to_string();
             parsed.push(parsed_step);
+        }
+        // Resolve references only after every step is known, so a step can
+        // depend on a later id.
+        for (index, step) in parsed.iter_mut().enumerate() {
+            if step.id.trim().is_empty() {
+                step.id = format!("t{}", index + 1);
+            }
+        }
+        for (from, reference) in raw_dependencies {
+            let to = match resolve_dep_ref(&parsed, &reference) {
+                Ok(to) => to,
+                Err(problem) => {
+                    return Err(format!("update_plan: step {} {problem}", from + 1));
+                }
+            };
+            if to == from {
+                return Err(format!("update_plan: step {} depends on itself", from + 1));
+            }
+            dependencies.push(PlanDependency { from, to });
         }
         validate_dependencies(parsed.len(), &dependencies)?;
         self.steps = parsed;
@@ -764,6 +1147,44 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Resolve a dependency reference against the parsed steps.
+fn resolve_dep_ref(steps: &[PlanStep], reference: &DepRef) -> Result<usize, String> {
+    match reference {
+        DepRef::Position(n) => {
+            if *n == 0 {
+                return Err("has a dependency at position 0; depends_on is 1-based".into());
+            }
+            if *n > steps.len() {
+                return Err(format!(
+                    "depends on step {n}, but there are only {} steps",
+                    steps.len()
+                ));
+            }
+            Ok(n - 1)
+        }
+        DepRef::Id(id) => {
+            if let Some(index) = steps.iter().position(|step| step.id == *id) {
+                return Ok(index);
+            }
+            if let Some(rest) = id.strip_prefix('t') {
+                if let Ok(n) = rest.parse::<usize>() {
+                    if n >= 1 && n <= steps.len() {
+                        return Ok(n - 1);
+                    }
+                }
+            }
+            Err(format!(
+                "depends on unknown task `{id}`; known tasks: {}",
+                steps
+                    .iter()
+                    .map(|step| step.id.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
+    }
+}
+
 fn parse_depends_on(value: Option<&Value>) -> Vec<usize> {
     let Some(value) = value else {
         return Vec::new();
@@ -784,6 +1205,52 @@ fn parse_depends_on(value: Option<&Value>) -> Vec<usize> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// A dependency reference: a 1-based position or a task id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepRef {
+    Position(usize),
+    Id(String),
+}
+
+/// Read a `depends_on` value: a number, a string, or an array of either. A
+/// string that parses as a number is treated as a 1-based position, otherwise
+/// it names a task id.
+pub fn dep_refs(value: &Value) -> Vec<DepRef> {
+    let mut out = Vec::new();
+    let mut push = |item: &Value| match item {
+        Value::Number(n) => {
+            if let Some(n) = n.as_u64() {
+                if n >= 1 {
+                    out.push(DepRef::Position(n as usize));
+                }
+            }
+        }
+        Value::String(raw) => {
+            for part in raw.split(',') {
+                let part = part.trim();
+                if part.is_empty() {
+                    continue;
+                }
+                match part.parse::<usize>() {
+                    Ok(n) if n >= 1 => out.push(DepRef::Position(n)),
+                    _ => out.push(DepRef::Id(part.to_string())),
+                }
+            }
+        }
+        _ => {}
+    };
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                push(item);
+            }
+        }
+        Value::Null => {}
+        other => push(other),
+    }
+    out
 }
 
 fn validate_dependencies(count: usize, dependencies: &[PlanDependency]) -> Result<(), String> {
@@ -1015,6 +1482,127 @@ pub fn planning_prompt(goal: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn three_steps() -> Plan {
+        Plan::new(
+            "goal",
+            vec![
+                PlanStep::new("first"),
+                PlanStep::new("second"),
+                PlanStep::new("third"),
+            ],
+        )
+    }
+
+    #[test]
+    fn dynamic_task_creation_keeps_dependencies_valid() {
+        let mut plan = three_steps();
+        plan.dependencies = vec![PlanDependency { from: 1, to: 0 }];
+        let id = plan
+            .add_step(PlanStep::new("discovered work"), &["t2".into()])
+            .unwrap();
+        assert_eq!(id, "t4");
+        assert_eq!(plan.steps.len(), 4);
+        assert!(plan.is_ancestor_of("t1", "t4"));
+        assert!(plan.is_ancestor_of("t2", "t4"));
+        assert!(!plan.is_ancestor_of("t4", "second"));
+
+        // Unknown references and duplicate ids are refused without mutation.
+        assert!(plan
+            .add_step(PlanStep::new("x"), &["ghost".into()])
+            .is_err());
+        assert!(plan
+            .add_step(
+                PlanStep {
+                    id: "t1".into(),
+                    ..PlanStep::new("dup")
+                },
+                &[],
+            )
+            .is_err());
+        assert_eq!(plan.steps.len(), 4);
+    }
+
+    #[test]
+    fn dependency_updates_reject_cycles() {
+        let mut plan = three_steps();
+        plan.dependencies = vec![PlanDependency { from: 1, to: 0 }];
+        // second -> third is fine.
+        plan.set_dependencies("t3", &["t2".into()]).unwrap();
+        assert!(plan.is_ancestor_of("t1", "t3"));
+        // first -> third would close a cycle.
+        let error = plan
+            .set_dependencies("t1", &["t3".into()])
+            .expect_err("cycle");
+        assert!(error.to_lowercase().contains("cycle"), "{error}");
+        assert!(!plan.is_ancestor_of("t3", "t1"));
+
+        let mut update = serde_json::json!({ "depends_on": ["t3"] });
+        assert!(plan.update_step("t1", &update).is_err());
+        update = serde_json::json!({ "depends_on": "-not-a-ref" });
+        assert!(plan.update_step("t3", &update).is_err());
+        assert!(plan
+            .update_step("t3", &serde_json::json!({ "status": "nonsense" }))
+            .is_err());
+    }
+
+    #[test]
+    fn flexible_dependency_forms_are_parsed() {
+        let json = serde_json::json!({
+            "steps": [
+                {"id": "a", "title": "A"},
+                {"id": "b", "title": "B", "depends_on": "a"},
+                {"id": "c", "title": "C", "depends_on": ["a", "b"]},
+                {"id": "d", "title": "D", "depends_on": 3},
+            ]
+        });
+        let mut plan = Plan::new("g", vec![PlanStep::new("seed")]);
+        plan.update_from_input(&json).unwrap();
+        assert_eq!(plan.steps.len(), 4);
+        assert!(plan.is_ancestor_of("a", "b"));
+        assert!(plan.is_ancestor_of("a", "c"));
+        assert!(plan.is_ancestor_of("b", "c"));
+        assert!(plan.is_ancestor_of("c", "d"));
+    }
+
+    #[test]
+    fn deadlines_and_priorities_drive_execution_order() {
+        let mut plan = three_steps();
+        plan.steps[0].deadline_secs = Some(30);
+        plan.steps[1].priority = 1;
+        assert!(plan
+            .update_step("t3", &serde_json::json!({ "deadline_secs": 1 }))
+            .is_ok());
+        // A deadline below the floor is clamped, not accepted as-is.
+        assert_eq!(plan.steps[2].deadline_secs, Some(5));
+        assert!(plan
+            .update_step("t3", &serde_json::json!({ "deadline_secs": 60 }))
+            .is_ok());
+        assert_eq!(plan.steps[2].deadline_secs, Some(60));
+        let order = plan.execution_order();
+        assert_eq!(order.len(), 3);
+        // High priority runs first, everything else keeps plan order.
+        assert_eq!(order[0], 1, "{order:?}");
+        // A dependency overrides priority.
+        plan.dependencies = vec![PlanDependency { from: 1, to: 0 }];
+        let order = plan.execution_order();
+        let first = order.iter().position(|index| *index == 0).unwrap();
+        let second = order.iter().position(|index| *index == 1).unwrap();
+        assert!(first < second, "{order:?}");
+    }
+
+    #[test]
+    fn removing_a_task_that_others_need_is_refused() {
+        let mut plan = three_steps();
+        plan.dependencies = vec![PlanDependency { from: 2, to: 1 }];
+        assert!(plan.remove_step("t2").is_err());
+        plan.set_dependencies("t3", &[]).unwrap();
+        plan.remove_step("t2").unwrap();
+        assert_eq!(plan.steps.len(), 2);
+        // Indexes shift consistently for the remaining dependency.
+        assert!(plan.find_task("t3").is_some());
+        assert!(plan.steps.iter().all(|step| step.title != "second"));
+    }
 
     #[test]
     fn parses_json_plan_and_fenced_json() {

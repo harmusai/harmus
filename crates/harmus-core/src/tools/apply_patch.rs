@@ -45,6 +45,9 @@ impl Tool for ApplyPatchTool {
                 Ok(path) => path,
                 Err(e) => return ToolResult::err(format!("apply_patch: {e}")),
             };
+            if let Err(e) = ctx.ensure_in_scope(&workspace_relative(&ctx.root, &path)) {
+                return ToolResult::err(format!("apply_patch: {e}"));
+            }
             if let Err(e) = ctx.ensure_write_allowed(&path, force) {
                 return ToolResult::err(format!("apply_patch: {e}"));
             }

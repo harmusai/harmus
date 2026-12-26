@@ -12,6 +12,76 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+/// The files a task declared it owns.
+///
+/// A scope is a guard rail, not a sandbox: the filesystem tools refuse a path
+/// outside it, and `bash` is contained by the isolated workspace instead. An
+/// empty scope means "no declaration", which permits everything (the normal
+/// single-agent case).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileScope {
+    pub task_id: String,
+    pub allowed: Vec<String>,
+}
+
+impl FileScope {
+    pub fn new(task_id: impl Into<String>, allowed: Vec<String>) -> FileScope {
+        let mut allowed: Vec<String> = allowed
+            .into_iter()
+            .map(|path| path.trim().trim_start_matches("./").replace('\\', "/"))
+            .filter(|path| !path.is_empty())
+            .collect();
+        allowed.sort();
+        allowed.dedup();
+        FileScope {
+            task_id: task_id.into(),
+            allowed,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed.is_empty()
+    }
+
+    pub fn permits(&self, path: &str) -> bool {
+        if self.allowed.is_empty() {
+            return true;
+        }
+        path_in_scope(&self.allowed, path)
+    }
+
+    pub fn describe(&self) -> String {
+        if self.allowed.is_empty() {
+            return "the whole workspace".into();
+        }
+        self.allowed.join(", ")
+    }
+}
+
+/// Whether `path` is listed in, or below, any declared scope path. A declared
+/// directory (`src/auth`) permits files under it; a declared file permits
+/// itself exactly.
+pub fn path_in_scope(scope: &[String], path: &str) -> bool {
+    if scope.is_empty() {
+        return true;
+    }
+    let path = path.trim().trim_start_matches("./").replace('\\', "/");
+    scope.iter().any(|entry| {
+        let entry = entry.trim().trim_start_matches("./").replace('\\', "/");
+        if entry.is_empty() {
+            return true;
+        }
+        path == entry
+            || path
+                .strip_prefix(&entry)
+                .map(|rest| rest.starts_with('/'))
+                .unwrap_or(false)
+    })
+}
+
+/// External tools (MCP servers) available to this call, if any.
+pub type ExternalExecutor = dyn Fn(&crate::types::ToolCall) -> ToolResult + Send + Sync;
+
 /// Shared execution context passed to every tool call.
 pub struct ToolCtx {
     /// Working directory of the session.
@@ -26,6 +96,24 @@ pub struct ToolCtx {
     pub config: Arc<Config>,
     /// Live session, when the tool runs inside the agent loop.
     pub session: Option<Arc<Session>>,
+    /// Files the task declared it owns; write tools refuse anything else.
+    pub scope: Option<Arc<FileScope>>,
+    /// Specs and executor for external (MCP) tools, when configured.
+    pub external: Option<Arc<ExternalTools>>,
+}
+
+/// External tool specs plus a way to execute them by name.
+pub struct ExternalTools {
+    pub specs: Vec<crate::agent::ExternalTool>,
+    pub execute: Box<ExternalExecutor>,
+}
+
+impl std::fmt::Debug for ExternalTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalTools")
+            .field("specs", &self.specs.len())
+            .finish()
+    }
 }
 
 impl ToolCtx {
@@ -37,12 +125,38 @@ impl ToolCtx {
             env: Vec::new(),
             config: Arc::new(Config::default()),
             session: None,
+            scope: None,
+            external: None,
         }
     }
 
     pub fn with_session(mut self, session: Arc<Session>) -> ToolCtx {
         self.session = Some(session);
         self
+    }
+
+    pub fn with_scope(mut self, scope: Arc<FileScope>) -> ToolCtx {
+        self.scope = Some(scope);
+        self
+    }
+
+    pub fn with_external(mut self, external: Arc<ExternalTools>) -> ToolCtx {
+        self.external = Some(external);
+        self
+    }
+
+    /// Refuse a path the task did not declare. `rel` is workspace-relative.
+    pub fn ensure_in_scope(&self, rel: &str) -> Result<(), String> {
+        let Some(scope) = &self.scope else {
+            return Ok(());
+        };
+        if scope.permits(rel) {
+            return Ok(());
+        }
+        Err(format!(
+            "`{rel}` is outside the files this task owns ({}); stay in scope or ask the parent to widen it",
+            scope.describe()
+        ))
     }
 
     /// Resolve a tool path and enforce the workspace boundary.
@@ -190,6 +304,13 @@ pub fn builtin_tools() -> Vec<Box<dyn Tool>> {
         Box::new(skill::SkillTool),
         Box::new(memory::MemoryTool),
     ]
+}
+
+/// A resolved path expressed relative to the workspace root.
+pub fn workspace_relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.to_string_lossy().replace('\\', "/"))
 }
 
 /// Whether a tool name is built in.

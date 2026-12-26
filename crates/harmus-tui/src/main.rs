@@ -115,6 +115,15 @@ struct TaskItem {
     agent: String,
     status: String,
     summary: String,
+    /// Live supervision counters from the running agent.
+    turns: u32,
+    tool_calls: u32,
+    tokens: u64,
+    elapsed_ms: u64,
+    /// Integration outcome for an isolated task.
+    integration: String,
+    /// Artifacts this task posted (kind: title).
+    artifacts: Vec<String>,
 }
 
 impl TaskBoard {
@@ -150,6 +159,80 @@ impl TaskBoard {
         }
     }
 
+    /// Update live counters for a running task.
+    fn progress(
+        &mut self,
+        id: &str,
+        agent: &str,
+        turns: u32,
+        tool_calls: u32,
+        tokens: u64,
+        elapsed_ms: u64,
+    ) {
+        if !self.items.contains_key(id) {
+            self.order.push(id.to_string());
+        }
+        let item = self.items.entry(id.to_string()).or_default();
+        if !agent.is_empty() {
+            item.agent = agent.to_string();
+        }
+        item.turns = turns;
+        item.tool_calls = tool_calls;
+        item.tokens = tokens;
+        item.elapsed_ms = elapsed_ms;
+        if item.status.is_empty() {
+            item.status = "running".to_string();
+        }
+    }
+
+    fn set_integration(&mut self, task_id: &str, status: &str) {
+        if let Some(item) = self.items.get_mut(task_id) {
+            item.integration = status.to_string();
+        }
+    }
+
+    fn add_artifact(&mut self, task_id: &str, kind: &str, title: &str) {
+        if let Some(item) = self.items.get_mut(task_id) {
+            item.artifacts.push(format!("{kind}: {title}"));
+        }
+    }
+
+    /// One line per running agent: role, objective, progress.
+    fn agents_line(&self) -> Option<String> {
+        let mut running: Vec<&TaskItem> = self
+            .order
+            .iter()
+            .filter_map(|id| self.items.get(id))
+            .filter(|item| matches!(item.status.as_str(), "in_progress" | "running" | "started"))
+            .collect();
+        if running.is_empty() {
+            return None;
+        }
+        running.truncate(3);
+        let parts: Vec<String> = running
+            .iter()
+            .map(|item| {
+                let role = if item.agent.is_empty() {
+                    "task"
+                } else {
+                    item.agent.as_str()
+                };
+                let stats = if item.turns > 0 {
+                    format!(
+                        " ({}t·{}c·{}s)",
+                        item.turns,
+                        item.tool_calls,
+                        item.elapsed_ms / 1000
+                    )
+                } else {
+                    String::new()
+                };
+                format!("{role}: {}{stats}", truncate_chars(&item.title, 40))
+            })
+            .collect();
+        Some(format!(" agents ▸ {}", parts.join("  ·  ")))
+    }
+
     fn sync_plan(&mut self, plan: &Plan) {
         self.order = plan.steps.iter().map(|step| step.id.clone()).collect();
         self.items.clear();
@@ -162,6 +245,7 @@ impl TaskBoard {
                     agent: step.agent.clone(),
                     status,
                     summary: step.note.clone(),
+                    ..TaskItem::default()
                 },
             );
         }
@@ -197,18 +281,23 @@ impl TaskBoard {
         if self.items.is_empty() {
             return "No tasks recorded.".to_string();
         }
-        let (done, failed, _) = self.counts();
+        let (done, failed, running) = self.counts();
         let mut out = String::new();
         if !self.workflow.is_empty() {
-            out.push_str(&format!(
-                "Workflow: {} ({})",
-                self.workflow,
-                if self.workflow_status.is_empty() {
-                    "running"
-                } else {
-                    &self.workflow_status
-                }
-            ));
+            // A plan synced from disk carries no live status, so the board's
+            // own counters decide; a finished run must not keep saying running.
+            let status = match self.workflow_status.as_str() {
+                "finished" | "cancelled" | "incomplete" => self.workflow_status.as_str(),
+                _ if running > 0 => "running",
+                _ if failed > 0 => "incomplete",
+                _ if done == self.items.len() && done > 0 => "finished",
+                _ => "pending",
+            };
+            out.push_str(&format!("Workflow: {} ({status})", self.workflow));
+            out.push('\n');
+        }
+        if let Some(agents) = self.agents_line() {
+            out.push_str(&agents);
             out.push('\n');
         }
         for id in &self.order {
@@ -227,6 +316,20 @@ impl TaskBoard {
                 "  {mark} {:<12} {:<11} {}",
                 id, item.agent, item.title
             ));
+            if !item.integration.is_empty() {
+                out.push_str(&format!(" [integration: {}]", item.integration));
+            }
+            if item.turns > 0
+                && matches!(item.status.as_str(), "in_progress" | "running" | "started")
+            {
+                out.push_str(&format!(
+                    " · {}t {}c {}tok {}s",
+                    item.turns,
+                    item.tool_calls,
+                    item.tokens,
+                    item.elapsed_ms / 1000
+                ));
+            }
             if !item.summary.is_empty() {
                 out.push_str(&format!(
                     " — {}",
@@ -415,7 +518,7 @@ enum UiMsg {
     Verification(VerificationReport),
     Compacted(Result<Option<harmus_core::compact::CompactionOutcome>, String>),
     Review(Result<harmus_core::review::ReviewReport, String>),
-    Workflow(Result<harmus_core::orchestrator::OrchestrationReport, String>),
+    Workflow(Result<Box<harmus_core::orchestrator::OrchestrationReport>, String>),
     Approval(ApprovalRequest, mpsc::Sender<bool>),
     Entries(Vec<Entry>),
     Resumed(Box<Result<Arc<Session>, String>>),
@@ -1405,6 +1508,45 @@ fn apply_event(st: &AppState, event: AgentEvent) {
                 }
             }
         }
+        AgentEvent::TaskProgress {
+            id,
+            agent,
+            turns,
+            tool_calls,
+            tokens,
+            elapsed_ms,
+        } => {
+            st.ui
+                .tasks
+                .borrow_mut()
+                .progress(&id, &agent, turns, tool_calls, tokens, elapsed_ms);
+        }
+        AgentEvent::Artifact {
+            task_id,
+            kind,
+            title,
+        } => {
+            st.ui
+                .tasks
+                .borrow_mut()
+                .add_artifact(&task_id, &kind, &title);
+            st.ui.notice(format!("artifact {task_id} {kind}: {title}"));
+        }
+        AgentEvent::Integration {
+            task_id,
+            status,
+            summary,
+        } => {
+            st.ui.tasks.borrow_mut().set_integration(&task_id, &status);
+            if status == "conflict" || status == "invalid" || status == "user_change" {
+                st.ui.error(format!(
+                    "integration {task_id} {status}: {}",
+                    truncate_chars(&one_line(&summary), 160)
+                ));
+            } else {
+                st.ui.notice(format!("integration {task_id}: {status}"));
+            }
+        }
         AgentEvent::Workflow {
             name,
             status,
@@ -1434,6 +1576,11 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                 "/model [id] — show or switch the model",
                 "/plan [goal] — show the plan, or produce one without changing files",
                 "/tasks — show the task graph and agent assignments",
+                "/pause · /continue — hold or continue task scheduling",
+                "/cancel <task> — cancel one task without stopping the run",
+                "/agents — list agent roles, models, and limits",
+                "/workspaces — isolated workspaces and integration state",
+                "/artifacts — what the agents reported for this session",
                 "/workflow [list|show|run] — inspect or run an engineering workflow",
                 "/verify — run the project's checks",
                 "/compact — compact the conversation now",
@@ -1474,6 +1621,118 @@ fn handle_command(cx: &mut Cx<'_>, st: &AppState, line: String) {
                         update_status(st, Instant::now(), true);
                     }
                     Err(error) => st.ui.error(format!("model switch failed: {error}")),
+                }
+            }
+        }
+        "/pause" => {
+            let session = st.session.borrow().clone();
+            session.pause();
+            st.ui.notice(
+                "paused: running agents finish their turn, no new task starts until /continue",
+            );
+        }
+        "/continue" => {
+            let session = st.session.borrow().clone();
+            session.unpause();
+            st.ui.notice("resumed");
+        }
+        "/cancel" => {
+            let task = rest.trim();
+            if task.is_empty() {
+                st.ui.error("usage: /cancel <task-id>");
+            } else {
+                let session = st.session.borrow().clone();
+                let mut plan = session.plan();
+                let index = plan.as_ref().and_then(|plan| plan.find_task(task));
+                match (index, plan.as_mut()) {
+                    (Some(index), Some(plan)) => {
+                        let id = plan.steps[index].id.clone();
+                        session.task_cancel_flag(&id);
+                        session.cancel_task(&id);
+                        match plan.cancel(index) {
+                            Ok(()) => {
+                                session.set_plan(plan.clone());
+                                st.ui.tasks.borrow_mut().sync_plan(plan);
+                                st.ui.notice(format!("cancelled task {id}"));
+                            }
+                            Err(error) => st.ui.error(format!("cannot cancel {id}: {error}")),
+                        }
+                    }
+                    _ => st.ui.error(format!("no task matching `{task}`")),
+                }
+            }
+        }
+        "/agents" => {
+            st.ui.info("agent roles:");
+            for role in harmus_core::subagent::AgentRole::ALL {
+                let profile = harmus_core::subagent::RoleProfile::for_config(&st.config, *role);
+                st.ui.info(format!(
+                    "  {:<14} {:<10} {:<22} {}",
+                    role.as_str(),
+                    if role.read_only() {
+                        "read-only"
+                    } else {
+                        "writes"
+                    },
+                    profile
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| "(session model)".to_string()),
+                    role.description()
+                ));
+            }
+        }
+        "/artifacts" => {
+            let session = st.session.borrow().clone();
+            let board =
+                harmus_core::artifacts::ArtifactBoard::for_session(&session.root, &session.id);
+            let artifacts = board.all();
+            if artifacts.is_empty() {
+                st.ui.info("no artifacts recorded for this session");
+            } else {
+                st.ui.info(format!("{} artifact(s):", artifacts.len()));
+                for artifact in artifacts {
+                    st.ui.push(Entry::new(
+                        EntryKind::Info,
+                        "",
+                        format!(
+                            "  [{}] {} — {}",
+                            artifact.kind.as_str(),
+                            artifact.task_id,
+                            truncate_chars(&one_line(&artifact.title), 120)
+                        ),
+                    ));
+                }
+            }
+        }
+        "/workspaces" => {
+            let session = st.session.borrow().clone();
+            let available = harmus_core::orchestrator::isolation_available(&session.root);
+            let workspaces = harmus_core::orchestrator::workspace_status(&session.root);
+            st.ui.info(format!(
+                "isolation: {} · worktree available: {} · parallel writes: {}",
+                st.config.workspaces.isolation.as_str(),
+                if available { "yes" } else { "no" },
+                if st.config.workspaces.parallel_writes {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+            if workspaces.is_empty() {
+                st.ui.info("no isolated workspaces");
+            } else {
+                for workspace in workspaces {
+                    st.ui.info(format!(
+                        "  {:<14} {:<6} {}",
+                        workspace.task_id,
+                        if workspace.registered {
+                            "live"
+                        } else {
+                            "stale"
+                        },
+                        workspace.path.display()
+                    ));
                 }
             }
         }
@@ -2763,7 +3022,7 @@ fn spawn_workflow(
                 &mut emit,
             )
         })();
-        let _ = tx.send(UiMsg::Workflow(result));
+        let _ = tx.send(UiMsg::Workflow(result.map(Box::new)));
     });
 }
 
@@ -3023,6 +3282,62 @@ mod tests {
         assert!(rendered.contains("✓ research"), "{rendered}");
         assert!(rendered.contains("● implement"), "{rendered}");
         assert!(rendered.contains("1 completed"), "{rendered}");
+    }
+
+    #[test]
+    fn a_finished_workflow_board_does_not_report_running() {
+        let mut board = TaskBoard::default();
+        board.set_workflow("feature-development", "started");
+        board.update("a", "A", "research", "completed", "");
+        board.update("b", "B", "coding", "completed", "");
+        let rendered = board.render();
+        assert!(
+            rendered.contains("Workflow: feature-development (finished)"),
+            "{rendered}"
+        );
+        board.update("b", "B", "coding", "failed", "no diff");
+        let rendered = board.render();
+        assert!(
+            rendered.contains("Workflow: feature-development (incomplete)"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn task_board_shows_live_agent_progress() {
+        let mut board = TaskBoard::default();
+        board.update("api", "Build the API", "backend", "started", "");
+        board.progress("api", "backend", 4, 9, 12_500, 61_000);
+        let rendered = board.render();
+        assert!(
+            rendered.contains("agents ▸ backend: Build the API (4t·9c·61s)"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("4t 9c 12500tok 61s"), "{rendered}");
+        // Progress on an unknown task introduces it as running instead of
+        // being dropped.
+        board.progress("docs", "documentation", 1, 1, 10, 1_000);
+        assert_eq!(board.current().unwrap().title, "Build the API");
+        assert_eq!(board.items["docs"].status, "running");
+        board.update("api", "Build the API", "backend", "completed", "done");
+        assert!(board.items["api"].status == "completed");
+        assert!(board.agents_line().unwrap().contains("documentation"));
+    }
+
+    #[test]
+    fn task_board_records_integration_and_artifacts() {
+        let mut board = TaskBoard::default();
+        board.update("api", "Build the API", "backend", "completed", "");
+        board.set_integration("api", "conflict");
+        board.add_artifact("api", "research", "found the routes");
+        board.add_artifact("api", "test_result", "cargo test passes");
+        let rendered = board.render();
+        assert!(rendered.contains("[integration: conflict]"), "{rendered}");
+        assert_eq!(board.items["api"].artifacts.len(), 2);
+        // Unknown tasks never invent entries.
+        board.add_artifact("ghost", "research", "x");
+        board.set_integration("ghost", "integrated");
+        assert!(!board.items.contains_key("ghost"));
     }
 
     #[test]

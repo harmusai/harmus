@@ -151,6 +151,9 @@ impl Usage {
 pub enum StreamEvent {
     TextDelta(String),
     Usage(Usage),
+    /// A provider-level notice the caller may surface (for example a
+    /// fallback provider answering after a failure). Never model output.
+    Notice(String),
 }
 
 /// The finished assistant turn after streaming completes.

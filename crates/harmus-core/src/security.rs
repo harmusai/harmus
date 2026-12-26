@@ -196,6 +196,43 @@ pub fn destructive_reason(command: &str) -> Option<&'static str> {
 
 /// Commands that change shared or repository state. They are never run
 /// automatically, even when `allowDestructive` is set.
+/// Whether a command looks like a build, test, or check rather than a write.
+/// Used to decide whether an agent produced verification evidence; it is a
+/// heuristic for reporting, never an authorization decision.
+pub fn looks_like_check(command: &str) -> bool {
+    let command = command.to_lowercase();
+    [
+        "cargo test",
+        "cargo check",
+        "cargo build",
+        "cargo clippy",
+        "cargo fmt",
+        "bun test",
+        "bun run test",
+        "npm test",
+        "npm run test",
+        "pnpm test",
+        "yarn test",
+        "pytest",
+        "python -m pytest",
+        "go test",
+        "go build",
+        "go vet",
+        "make test",
+        "make check",
+        "mvn test",
+        "gradle test",
+        "dotnet test",
+        "swift test",
+        "ctest",
+        "tsc",
+        "eslint",
+        "ruff",
+    ]
+    .iter()
+    .any(|probe| command.contains(probe))
+}
+
 pub fn side_effect_reason(command: &str) -> Option<&'static str> {
     let compact = command
         .to_lowercase()

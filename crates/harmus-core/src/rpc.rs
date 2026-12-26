@@ -7,6 +7,7 @@
 use crate::agent::{run_planning_turn, run_turn, AgentEvent, AgentHooks, ExternalTool};
 use crate::config::{instantiate, Config, TaskKind};
 use crate::context::{load_context_files, load_context_report};
+use crate::orchestrator as orchestration;
 use crate::security::ApprovalRequest;
 use crate::session::{self, Session};
 use crate::system::build_system_prompt_for;
@@ -32,6 +33,8 @@ pub struct RpcState {
     next_id: AtomicU64,
     shutdown: Arc<AtomicBool>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Live MCP connections, one per session, reused across turns.
+    mcp: Mutex<HashMap<String, Arc<crate::mcp::McpRegistry>>>,
 }
 
 impl RpcState {
@@ -50,6 +53,37 @@ impl RpcState {
     }
 
     /// Send a core→client request and wait for the response.
+    /// The MCP registry for a session, started on first use and reused for
+    /// later turns so external servers are not respawned per message.
+    fn mcp_registry(
+        &self,
+        session_id: &str,
+        config: &Config,
+    ) -> Option<Arc<crate::mcp::McpRegistry>> {
+        if !config.mcp.enabled {
+            return None;
+        }
+        let mut registries = self.mcp.lock().unwrap();
+        Some(Arc::clone(
+            registries.entry(session_id.to_string()).or_insert_with(|| {
+                Arc::new(crate::mcp::McpRegistry::from_config(
+                    config,
+                    &config.project_root,
+                ))
+            }),
+        ))
+    }
+
+    fn shutdown_mcp(&self) {
+        let registries = {
+            let mut guard = self.mcp.lock().unwrap();
+            std::mem::take(&mut *guard)
+        };
+        for registry in registries.values() {
+            registry.shutdown();
+        }
+    }
+
     fn request_client(&self, method: &str, params: Value, timeout: Duration) -> Option<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -81,6 +115,7 @@ pub fn serve() -> i32 {
         next_id: AtomicU64::new(1),
         shutdown: Arc::new(AtomicBool::new(false)),
         threads: Mutex::new(Vec::new()),
+        mcp: Mutex::new(HashMap::new()),
     });
 
     let stdin = std::io::stdin();
@@ -224,6 +259,9 @@ fn session_json(session: &Session) -> Value {
         "changes": session.changes(),
         "verification": session.verification(),
         "checkpointError": session.checkpoint_error(),
+        "paused": session.is_paused(),
+        "pausedMs": session.paused_ms(),
+        "orchestration": session.orchestration_state(),
     })
 }
 
@@ -254,12 +292,13 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "agentDir": crate::AGENT_DIR,
                 "globalDir": crate::util::global_agent_dir().to_string_lossy(),
                 "model": model,
-                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals", "review", "checkpoints", "tasks", "workflows", "skills", "memory", "repo", "routing", "subagents"],
+                "capabilities": ["plan", "resume", "compact", "verify", "git", "approvals", "review", "checkpoints", "tasks", "workflows", "skills", "memory", "repo", "routing", "subagents", "agents", "workspaces", "integration", "artifacts", "mcp"],
             }))
         }
         "ping" => Ok(json!("pong")),
         "shutdown" => {
             state.shutdown.store(true, Ordering::Relaxed);
+            state.shutdown_mcp();
             Ok(json!("bye"))
         }
         "models.list" => {
@@ -499,7 +538,51 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     "enabled": config.subagents.enabled,
                     "maxDelegations": config.subagents.max_delegations,
                     "maxSteps": config.subagents.max_steps,
+                    "maxParallel": config.subagents.max_parallel,
                     "allowImplementation": config.subagents.allow_implementation,
+                    "timeoutSecs": config.subagents.timeout_secs,
+                },
+                "agents": crate::subagent::AgentRole::ALL
+                    .iter()
+                    .map(|role| {
+                        let profile = crate::subagent::RoleProfile::for_config(&config, *role);
+                        json!({
+                            "role": role.as_str(),
+                            "model": profile.model,
+                            "fallbacks": profile.fallbacks,
+                            "maxSteps": profile.max_steps,
+                            "tokenBudget": profile.token_budget,
+                            "timeoutSecs": profile.timeout_secs,
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+                "workspaces": {
+                    "isolation": config.workspaces.isolation.as_str(),
+                    "parallelWrites": config.workspaces.parallel_writes,
+                    "maxParallelWrites": config.workspaces.max_parallel_writes,
+                    "keep": config.workspaces.keep,
+                    "available": orchestration::isolation_available(&config.project_root),
+                },
+                "mcp": {
+                    "enabled": config.mcp.enabled,
+                    "servers": config
+                        .mcp
+                        .servers
+                        .iter()
+                        .map(|server| json!({
+                            "name": server.name,
+                            "enabled": server.enabled,
+                            "requireApproval": server.require_approval,
+                        }))
+                        .collect::<Vec<_>>(),
+                },
+                "review": {
+                    "gate": config.review_gate.as_str(),
+                },
+                "security": {
+                    "autonomy": config.autonomy.as_str(),
+                    "approvals": config.confirm_bash,
+                    "redactSecrets": true,
                 },
                 "checkpoints": config.checkpoints,
                 "turnTimeout": config.turn_timeout_secs,
@@ -637,7 +720,7 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 if let Some(turns) = params.get("maxTurns").and_then(Value::as_u64) {
                     config.max_turns = (turns as u32).max(1);
                 }
-                let external = external_specs()
+                let mut external = external_specs()
                     .lock()
                     .unwrap()
                     .get(&session_id)
@@ -650,10 +733,55 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 session.set_context_window(config.context_window_for(&resolved));
                 let provider = crate::agent::provider_for(&resolved);
 
+                let approval_state = Arc::clone(state);
+                let approval_sid = session_id.clone();
+                let approval_gate: crate::mcp::ApprovalGate =
+                    Arc::new(move |request: &ApprovalRequest| -> bool {
+                        let result = approval_state.request_client(
+                            "harmus/approval",
+                            json!({
+                                "sessionId": approval_sid,
+                                "command": crate::security::redact_command(&request.command),
+                                "reason": request.reason.as_str(),
+                                "detail": request.detail,
+                            }),
+                            APPROVAL_TIMEOUT,
+                        );
+                        result
+                            .and_then(|r| r.get("approved").and_then(Value::as_bool))
+                            .unwrap_or(false)
+                    });
+
+                // MCP tools join the same external-tool path plugins use, so
+                // there is one execution architecture and one approval gate.
+                let mcp_registry = state.mcp_registry(&session_id, &config);
+                if let Some(registry) = &mcp_registry {
+                    match registry.specs() {
+                        Ok(specs) => external.extend(specs),
+                        Err(error) => state.notify_event(
+                            &session_id,
+                            AgentEvent::Notice {
+                                text: format!("MCP tools unavailable: {error}"),
+                            },
+                        ),
+                    }
+                }
+
+                let bridge_registry = mcp_registry.clone();
+                let bridge_gate = Arc::clone(&approval_gate);
                 let external_bridge = (!external.is_empty()).then(|| {
                     let state = Arc::clone(state);
                     let sid = session_id.clone();
                     Box::new(move |call: &ToolCall| -> ToolResult {
+                        if let Some(registry) = &bridge_registry {
+                            if registry.has_tool(&call.name) {
+                                return registry.call(
+                                    &call.name,
+                                    &call.input,
+                                    Some(bridge_gate.as_ref()),
+                                );
+                            }
+                        }
                         let result = state.request_client(
                             "harmus/externalTool",
                             json!({ "sessionId": sid, "name": call.name, "input": call.input }),
@@ -680,24 +808,11 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     }) as Box<dyn Fn(&ToolCall) -> ToolResult + Send>
                 });
 
-                let approval_state = Arc::clone(state);
-                let approval_sid = session_id.clone();
-                let approval_bridge = Box::new(move |request: &ApprovalRequest| -> bool {
-                    let result = approval_state.request_client(
-                        "harmus/approval",
-                        json!({
-                            "sessionId": approval_sid,
-                            "command": crate::security::redact_command(&request.command),
-                            "reason": request.reason.as_str(),
-                            "detail": request.detail,
-                        }),
-                        APPROVAL_TIMEOUT,
-                    );
-                    result
-                        .and_then(|r| r.get("approved").and_then(Value::as_bool))
-                        .unwrap_or(false)
-                })
-                    as Box<dyn Fn(&ApprovalRequest) -> bool + Send>;
+                let approval_bridge = {
+                    let gate = Arc::clone(&approval_gate);
+                    Box::new(move |request: &ApprovalRequest| -> bool { gate(request) })
+                        as Box<dyn Fn(&ApprovalRequest) -> bool + Send>
+                };
 
                 let notify_state = Arc::clone(state);
                 let notify_sid = session_id.clone();
@@ -716,7 +831,8 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                     &external,
                     &text,
                     &mut hooks,
-                )?;
+                );
+                let outcome = outcome?;
                 Ok(json!({
                     "ok": true,
                     "text": outcome.text,
@@ -773,6 +889,139 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
             let session = session_by_id(state, session_id)?;
             session.cancel.store(true, Ordering::Relaxed);
             Ok(json!({ "ok": true }))
+        }
+        "session.pause" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.pause: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            session.pause();
+            Ok(json!({ "ok": true, "paused": session.is_paused() }))
+        }
+        "session.resumeRun" | "session.unpause" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.resumeRun: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            session.unpause();
+            Ok(json!({ "ok": true, "paused": session.is_paused() }))
+        }
+        "session.taskCancel" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.taskCancel: missing sessionId")?;
+            let task = param_str(params, "task").ok_or("session.taskCancel: missing task")?;
+            let session = session_by_id(state, session_id)?;
+            let mut plan = session
+                .plan()
+                .ok_or("session.taskCancel: session has no task graph")?;
+            let index = plan
+                .find_task(task)
+                .ok_or_else(|| format!("session.taskCancel: no task matching `{task}`"))?;
+            let id = plan.steps[index].id.clone();
+            // Register the flag so a running agent sees the cancellation, then
+            // mark the step cancelled.
+            session.task_cancel_flag(&id);
+            session.cancel_task(&id);
+            plan.cancel(index)?;
+            session.set_plan(plan.clone());
+            Ok(json!({
+                "ok": true,
+                "plan": plan.to_json(),
+                "summary": plan.summary_line(),
+            }))
+        }
+        "session.orchestration" => {
+            let session_id =
+                param_str(params, "sessionId").ok_or("session.orchestration: missing sessionId")?;
+            let session = session_by_id(state, session_id)?;
+            Ok(json!({
+                "paused": session.is_paused(),
+                "pausedMs": session.paused_ms(),
+                "state": session.orchestration_state(),
+                "plan": session.plan().map(|plan| plan.to_json()),
+                "workspaces": orchestration::workspace_status(&session.root),
+            }))
+        }
+        "workspaces.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            Ok(json!({
+                "available": orchestration::isolation_available(&config.project_root),
+                "isolation": config.workspaces.isolation.as_str(),
+                "parallelWrites": config.workspaces.parallel_writes,
+                "workspaces": orchestration::workspace_status(&config.project_root),
+            }))
+        }
+        "workspaces.clean" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let manager = crate::workspace::WorkspaceManager::new(&config.project_root, false);
+            let removed = manager.prune()?;
+            Ok(json!({
+                "removed": removed
+                    .iter()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .collect::<Vec<_>>(),
+            }))
+        }
+        "mcp.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            let registry = crate::mcp::McpRegistry::from_config(&config, &config.project_root);
+            let (tools, status) = registry.discover();
+            let rendered = crate::mcp::render_status(&tools, &status, Some(&registry));
+            let denied: Vec<String> = tools
+                .iter()
+                .filter(|tool| !registry.permitted(&tool.server, &tool.name))
+                .map(|tool| tool.qualified.clone())
+                .collect();
+            registry.shutdown();
+            Ok(json!({
+                "enabled": config.mcp.enabled,
+                "servers": status,
+                "tools": tools,
+                "denied": denied,
+                "status": rendered,
+            }))
+        }
+        "mcp.call" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            if !config.mcp.enabled {
+                return Err("mcp.call: MCP is disabled (set mcp.enabled = true)".into());
+            }
+            let tool = param_str(params, "tool").ok_or("mcp.call: missing tool")?;
+            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
+            let registry = crate::mcp::McpRegistry::from_config(&config, &config.project_root);
+            // The RPC caller is an explicit user action, so the approval gate
+            // is the RPC request itself; allowTools/denyTools still apply.
+            let result = registry.call(tool, &arguments, Some(&|_| true));
+            registry.shutdown();
+            Ok(json!({ "output": result.output, "error": result.error }))
+        }
+        "artifacts.list" => {
+            let session_id = param_str(params, "sessionId");
+            let boards: Vec<Value> = match session_id {
+                Some(id) => {
+                    let session = session_by_id(state, id)?;
+                    let board =
+                        crate::artifacts::ArtifactBoard::for_session(&session.root, &session.id);
+                    vec![json!({ "session": session.id, "artifacts": board.all() })]
+                }
+                None => {
+                    let cwd = cwd_of(params);
+                    let config = Config::load(&cwd);
+                    crate::session::list_sessions(&config.project_root)
+                        .iter()
+                        .map(|meta| {
+                            let board = crate::artifacts::ArtifactBoard::for_session(
+                                &config.project_root,
+                                &meta.id,
+                            );
+                            json!({ "session": meta.id, "artifacts": board.all() })
+                        })
+                        .collect()
+                }
+            };
+            Ok(json!({ "sessions": boards }))
         }
         "session.list" => {
             let cwd = cwd_of(params);
@@ -977,15 +1226,30 @@ fn handle_request(state: &Arc<RpcState>, method: &str, params: &Value) -> Result
                 "issues": crate::workflow::validate(&workflow),
             }))
         }
-        "agents.list" => Ok(json!({
-            "agents": crate::subagent::AgentRole::ALL.iter().map(|role| json!({
-                "role": role.as_str(),
-                "description": role.description(),
-                "readOnly": role.read_only(),
-                "writesFiles": role.writes_files(),
-                "tools": role.allowed_tools(),
-            })).collect::<Vec<_>>(),
-        })),
+        "agents.list" => {
+            let cwd = cwd_of(params);
+            let config = Config::load(&cwd);
+            Ok(json!({
+                "agents": crate::subagent::AgentRole::ALL.iter().map(|role| {
+                    let profile = crate::subagent::RoleProfile::for_config(&config, *role);
+                    json!({
+                        "role": role.as_str(),
+                        "description": role.description(),
+                        "readOnly": role.read_only(),
+                        "writesFiles": role.writes_files(),
+                        "tools": profile.tools,
+                        "model": profile.model,
+                        "fallbacks": profile.fallbacks,
+                        "maxSteps": profile.max_steps,
+                        "maxToolCalls": profile.max_tool_calls,
+                        "timeoutSecs": profile.timeout_secs,
+                        "tokenBudget": profile.token_budget,
+                    })
+                }).collect::<Vec<_>>(),
+                "allowImplementation": config.subagents.allow_implementation,
+                "parallelWrites": config.workspaces.parallel_writes,
+            }))
+        }
         "skills.list" => {
             let cwd = cwd_of(params);
             let config = Config::load(&cwd);

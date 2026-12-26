@@ -81,6 +81,27 @@ pub enum AgentEvent {
         status: String,
         summary: String,
     },
+    /// A running task reported progress (turns, tool calls, tokens, time).
+    TaskProgress {
+        id: String,
+        agent: String,
+        turns: u32,
+        tool_calls: u32,
+        tokens: u64,
+        elapsed_ms: u64,
+    },
+    /// An agent posted a structured artifact.
+    Artifact {
+        task_id: String,
+        kind: String,
+        title: String,
+    },
+    /// Integration produced a result for one task.
+    Integration {
+        task_id: String,
+        status: String,
+        summary: String,
+    },
     Notice {
         text: String,
     },
@@ -152,6 +173,37 @@ impl AgentEvent {
                 status,
                 summary,
             } => json!({ "type": "workflow", "name": name, "status": status, "summary": summary }),
+            AgentEvent::TaskProgress {
+                id,
+                agent,
+                turns,
+                tool_calls,
+                tokens,
+                elapsed_ms,
+            } => json!({
+                "type": "task_progress",
+                "id": id,
+                "agent": agent,
+                "turns": turns,
+                "toolCalls": tool_calls,
+                "tokens": tokens,
+                "elapsedMs": elapsed_ms,
+            }),
+            AgentEvent::Artifact {
+                task_id,
+                kind,
+                title,
+            } => json!({ "type": "artifact", "taskId": task_id, "kind": kind, "title": title }),
+            AgentEvent::Integration {
+                task_id,
+                status,
+                summary,
+            } => json!({
+                "type": "integration",
+                "taskId": task_id,
+                "status": status,
+                "summary": summary,
+            }),
             AgentEvent::Notice { text } => json!({ "type": "notice", "text": text }),
         }
     }
@@ -355,6 +407,8 @@ fn run_loop(
         ],
         config: Arc::new(config.clone()),
         session: Some(Arc::clone(session)),
+        scope: None,
+        external: None,
     };
 
     let changes_at_start = session.changes().len();
@@ -895,22 +949,22 @@ fn handle_delegate(
         max_tool_calls: config.subagents.max_tool_calls,
         timeout_secs: config.subagents.timeout_secs,
         max_output_tokens: config.subagents.token_budget,
+        tools: None,
+        requires_verification: Vec::new(),
+        max_repeats: config.max_repeated_calls,
     };
-    let routed = match role {
-        crate::subagent::AgentRole::Planning => {
-            config.resolve_task_model(TaskKind::Planning, None).ok()
+    let routed_provider = match crate::routing::explicit_route(config, role, None) {
+        Ok(Some(route)) => Some(route.provider()),
+        Ok(None) => None,
+        Err(error) => {
+            (hooks.emit)(AgentEvent::Subagent {
+                role: role.as_str().into(),
+                status: "failed".into(),
+                summary: error,
+            });
+            return ToolResult::err("the delegated role has no compatible model configured");
         }
-        crate::subagent::AgentRole::Review => {
-            config.resolve_task_model(TaskKind::Review, None).ok()
-        }
-        crate::subagent::AgentRole::Coding
-        | crate::subagent::AgentRole::Testing
-        | crate::subagent::AgentRole::Debugging => config
-            .resolve_task_model(TaskKind::Implementation, None)
-            .ok(),
-        crate::subagent::AgentRole::Research => None,
     };
-    let routed_provider = routed.map(|resolved| provider_for(&resolved));
     let active_provider: &dyn crate::providers::Provider = routed_provider
         .as_ref()
         .map(|provider| provider.as_ref())
@@ -1011,6 +1065,11 @@ fn execute_call(
     if let Some(external) = &hooks.external {
         if external_tools.iter().any(|t| t.spec.name == call.name) {
             return external(call);
+        }
+    }
+    if let Some(external) = &ctx.external {
+        if external.specs.iter().any(|t| t.spec.name == call.name) {
+            return (external.execute)(call);
         }
     }
     let Some(tool) = builtin.iter().find(|t| t.name() == call.name) else {

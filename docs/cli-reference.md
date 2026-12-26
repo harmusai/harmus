@@ -31,7 +31,10 @@ harmus [command] [flags] [args]
 | `workflows [list\|show\|run]` | reusable engineering workflows |
 | `skills [list\|show\|validate\|approve\|disable\|enable]` | project and global skills |
 | `memory [list\|search\|add\|forget\|prune]` | durable project memory |
-| `agents [--json]` | specialized subagent roles and delegation settings |
+| `agents [--json]` | agent roles with mode, model, budgets, and limits |
+| `workspaces [list\|clean] [--json]` | isolated git worktrees per task and cleanup |
+| `artifacts [--session id] [--json]` | structured facts the agents reported |
+| `mcp [list] [--json]` | configured MCP servers, status, and discovered tools |
 | `autonomy [--json]` | the active autonomy level and approval policy |
 | `doctor` | environment report + offline self-test |
 | `version`, `help` | the obvious |
@@ -97,7 +100,9 @@ Checkpoints can be disabled with `"checkpoints": false`.
 ## Tasks
 
 `harmus tasks` reads the task graph persisted in a session transcript. With no
-`--session`, it uses the most recent session that has one.
+`--session`, it uses the most recent session that has one. The listing shows
+per-task status, role, attempts, isolated workspace, integration result, and
+any validation rejection.
 
 ```sh
 harmus tasks                          # steps, status, assignments, summary
@@ -154,13 +159,46 @@ Credential-shaped text is refused. See [memory.md](memory.md).
 ## Agents and autonomy
 
 ```sh
-harmus agents          # roles, modes, delegation limits
+harmus agents          # roles, modes, effective model, budgets, limits
 harmus autonomy        # level, destructive policy, publishing rule
 ```
 
+`harmus agents` also reports the delegation settings, the isolation and
+parallel-write policy, the review gate, and configured MCP servers, so one
+command answers "what is enabled right now". `--json` emits the same data.
+
 Delegation is off by default. `subagents.enabled` turns it on;
-`subagents.allowImplementation` additionally allows the roles that write.
-See [autonomy.md](autonomy.md) for the approval model.
+`subagents.allowImplementation` additionally allows the roles that write;
+`workspaces.parallelWrites` (with isolation) allows concurrent writes. See
+[orchestration.md](orchestration.md), [workspaces.md](workspaces.md), and
+[autonomy.md](autonomy.md).
+
+## Workspaces and artifacts
+
+```sh
+harmus workspaces            # isolation mode, availability, tracked worktrees
+harmus workspaces list       # same, explicit
+harmus workspaces clean      # remove live worktrees and stale directories
+harmus artifacts             # recent sessions with what the agents reported
+harmus artifacts --session 20261226-abc --json
+```
+
+A workspace is a git worktree under `.harmus/worktrees/<task-id>`. Write tasks
+use one when `workspaces.isolation` allows it; the change is integrated through
+the checks described in [workspaces.md](workspaces.md). See
+[orchestration.md](orchestration.md#agent-communication) for artifact kinds.
+
+## MCP servers
+
+```sh
+harmus mcp                   # enabled state, servers, tool count, errors
+harmus mcp list
+harmus mcp --json
+```
+
+MCP is off until `mcp.enabled` is true and at least one server is configured.
+A server that fails to start is reported without stopping the others. See
+[mcp.md](mcp.md).
 
 ## Index
 

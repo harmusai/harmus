@@ -690,6 +690,105 @@ fn json_candidates(text: &str) -> Vec<String> {
     out
 }
 
+/// How strictly review findings gate integration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GatePolicy {
+    /// Findings are reported but never block.
+    #[default]
+    Advisory,
+    /// Any high-severity finding, or a medium finding in a correctness,
+    /// security, regression, or requirement category, blocks integration.
+    Blocking,
+    /// Review is not run.
+    Off,
+}
+
+impl GatePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GatePolicy::Advisory => "advisory",
+            GatePolicy::Blocking => "blocking",
+            GatePolicy::Off => "off",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<GatePolicy> {
+        match raw.trim().to_lowercase().as_str() {
+            "off" | "none" => Some(GatePolicy::Off),
+            "advisory" | "report" => Some(GatePolicy::Advisory),
+            "blocking" | "block" | "strict" => Some(GatePolicy::Blocking),
+            _ => None,
+        }
+    }
+}
+
+/// The gate's verdict over a set of findings.
+#[derive(Debug, Clone, Default)]
+pub struct GateDecision {
+    pub blocked: bool,
+    pub blocking: Vec<Finding>,
+    pub summary: String,
+}
+
+/// Apply a gate policy to findings. A finding blocks only when the policy is
+/// blocking and the finding is severe enough; speculation is not treated as a
+/// defect, so an empty finding list always passes.
+pub fn gate(policy: GatePolicy, findings: &[Finding]) -> GateDecision {
+    if policy != GatePolicy::Blocking {
+        return GateDecision {
+            blocked: false,
+            blocking: Vec::new(),
+            summary: match policy {
+                GatePolicy::Off => "review gate off".into(),
+                _ => format!("{} finding(s), advisory only", findings.len()),
+            },
+        };
+    }
+    let blocking: Vec<Finding> = findings
+        .iter()
+        .filter(|finding| match finding.severity {
+            Severity::High => true,
+            Severity::Medium => matches!(
+                finding.category,
+                Category::Correctness
+                    | Category::Security
+                    | Category::Regression
+                    | Category::Requirements
+            ),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let blocked = !blocking.is_empty();
+    let summary = if blocked {
+        format!(
+            "review gate blocked integration on {} finding(s): {}",
+            blocking.len(),
+            blocking
+                .iter()
+                .take(3)
+                .map(|finding| format!(
+                    "{}({}) {}",
+                    finding.severity.as_str(),
+                    finding.category.as_str(),
+                    finding.description
+                ))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+    } else {
+        format!(
+            "review gate passed ({} finding(s), none blocking)",
+            findings.len()
+        )
+    };
+    GateDecision {
+        blocked,
+        blocking,
+        summary,
+    }
+}
+
 /// Run a review: deterministic checks first, then one model pass with no
 /// tools. A provider failure is reported in `note`; it never aborts the
 /// deterministic findings.

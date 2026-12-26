@@ -31,7 +31,7 @@
  * ```
  */
 
-export const SDK_VERSION = "0.7.0";
+export const SDK_VERSION = "0.8.0";
 export const HARMUS_PRODUCT = "Harmus";
 export const HARMUS_VENDOR = "Harmus";
 

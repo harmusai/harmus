@@ -614,7 +614,7 @@ pub fn run(
 
     let settings = OrchestratorSettings {
         allow_writes: config.subagents.allow_implementation,
-        review_writes: false,
+        review_writes: !matches!(config.review_gate, crate::review::GatePolicy::Off),
         max_tasks: workflow.steps.len().max(1),
         ..OrchestratorSettings::from_config(config)
     };
